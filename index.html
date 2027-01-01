@@ -178,6 +178,19 @@ pre{background:#0d0e0f;border:1px solid #333;border-radius:8px;padding:10px;whit
 #pTrk #trLoc label{font-size:12px;gap:4px;display:inline-flex;align-items:center;color:var(--mut)}
 #trCyc.on{background:#f0b64a;border-color:#f0b64a;color:#111}#trPun.on{background:#e0342f;border-color:#e0342f;color:#fff}
 #trList .mx .tkb{min-width:44px;padding:0}
+/* M4: editor (regio's en pianorol) */
+#trEd [hidden]{display:none!important}#trEdPos{min-width:2.6em;font-weight:700;color:var(--hi);font-variant-numeric:tabular-nums}
+#pTrk.ed #trTop,#pTrk.ed #trLoc,#pTrk.ed #trMaster,#pTrk.ed #trList,#pTrk.ed #trBot,#pTrk.ed>p.muted{display:none}
+#trEd .trbar{flex-wrap:nowrap;overflow-x:auto;margin-bottom:6px}#trEd .trbar>*{flex:0 0 auto;white-space:nowrap}
+#trEdName{max-width:7em;overflow:hidden;text-overflow:ellipsis}#trEdSel{font-size:12px;color:var(--mut);font-variant-numeric:tabular-nums}
+#trEdReg.on,#trEdRoll.on{background:var(--acc2);border-color:var(--acc2);color:#111}
+#trEdVel{width:110px;height:32px;accent-color:var(--acc2)}#trEdVelO{min-width:2em;font-size:12px}
+#pTrk #trEd label{font-size:12px;gap:4px;display:inline-flex;align-items:center}
+.edw{position:relative}#trEdCv{display:block;width:100%;height:220px;border-radius:6px;touch-action:none;cursor:crosshair}
+#trEdPh{position:absolute;top:0;bottom:0;width:2px;background:var(--hi);pointer-events:none}
+#trEd p.muted{font-size:12px;margin:6px 0 0}
+@media (orientation:portrait) and (max-width:600px){body.trEdit #bottom{display:none}}
+@media (orientation:landscape) and (max-height:500px){body.trEdit #bottom{display:none}#trEd .trbar{margin-bottom:4px}#trEd p.muted{display:none}#pTrk #trEd label{font-size:0}}
 #trNote{min-height:1.3em;color:#e5c4a0;font-size:13px;margin:0 0 6px}
 @media (orientation:landscape) and (max-height:500px){
  #pTrk .trbar button,#pTrk select,#trBpm{min-height:40px}#trList .pick,#trList .ms{min-height:40px;min-width:40px}
@@ -255,10 +268,31 @@ pre{background:#0d0e0f;border:1px solid #333;border-radius:8px;padding:10px;whit
     <button id="trPun" type="button" aria-pressed="false" disabled>⇥ Punch</button>
     <label>in <input id="trPunL" type="number" inputmode="numeric" min="1" max="64" value="2" aria-label="Punch-in bij maat" disabled></label><label>uit <input id="trPunR" type="number" inputmode="numeric" min="2" max="65" value="3" aria-label="Punch-out bij maat" disabled></label>
    </div>
+   <section id="trEd" hidden aria-label="Track bewerken">
+    <div class="row trbar" id="trEdBar">
+     <button id="trEdClose" type="button">✕ Klaar</button><button id="trEdPlay" type="button" aria-label="Afspelen of stoppen">▶</button><output id="trEdPos" aria-label="Positie">1.1</output><strong id="trEdName"></strong>
+     <button id="trEdReg" type="button" aria-pressed="true">Regio</button><button id="trEdRoll" type="button" aria-pressed="false">Pianorol</button>
+     <button id="trEdUndo" type="button" aria-label="Ongedaan maken">↶</button><button id="trEdRedo" type="button" aria-label="Opnieuw uitvoeren">↷</button>
+     <button id="trEdZo" type="button" aria-label="Uitzoomen">−</button><button id="trEdZi" type="button" aria-label="Inzoomen">+</button>
+     <label>Raster <select id="trEdGrid" aria-label="Raster bewerken"><option value="1">1/4</option><option value="0.5">1/8</option><option value="0.25">1/16</option><option value="0.125">1/32</option><option value="t8">1/8 triool</option><option value="t16">1/16 triool</option></select></label>
+     <output id="trEdSel" aria-live="polite"></output>
+    </div>
+    <div class="row trbar" data-m="reg">
+     <button id="trEdCut" type="button">Knip</button><button id="trEdCopy" type="button">Kopieer</button><button id="trEdPaste" type="button">Plak</button><button id="trEdDel" type="button">Wis</button><button id="trEdDup" type="button">Dupliceer</button>
+     <button id="trEdL" type="button" aria-label="Eén maat naar links">◀ maat</button><button id="trEdR" type="button" aria-label="Eén maat naar rechts">maat ▶</button>
+    </div>
+    <div class="row trbar" data-m="roll">
+     <button id="trEdAll" type="button">Alles</button><button id="trEdNDel" type="button">Wis</button><button id="trEdQ" type="button">Kwantiseer</button>
+     <label>Velocity <input id="trEdVel" type="range" min="1" max="127" step="1" value="100"></label><output id="trEdVelO">–</output>
+    </div>
+    <div class="edw"><canvas id="trEdCv" role="img" aria-label="Bewerkvlak: tik en sleep"></canvas><i id="trEdPh" class="ph" hidden></i></div>
+    <p class="muted" data-m="reg">Tik op een maat; tik op een tweede maat voor een bereik. Slepen schuift het beeld. Plakken kan ook op een andere track (Klaar → andere track → Bewerk).</p>
+    <p class="muted" data-m="roll">Tik op een leeg vak = noot (rasterlengte). Sleep een noot = verplaatsen, sleep het rechtereinde = lengte. Tik op de toetsen = luisteren. Slepen op leeg = beeld schuiven.</p>
+   </section>
    <div class="row trbar" id="trMaster"><label>Master <input id="trMVol" type="range" min="0" max="1" step="0.01" value="1" disabled></label><output id="trMOut">0,0 dB</output>
     <div id="trMMeter" class="meter" role="img" aria-label="Masterniveau"><i></i></div><button id="trClip" type="button" hidden aria-label="Clipping, tik om te wissen">CLIP</button></div>
    <ul id="trList"></ul>
-   <div class="row trbar">
+   <div class="row trbar" id="trBot">
     <button id="trAdd" type="button" disabled>+ Track</button>
     <label>Raster <select id="trGrid" disabled><option value="1">1/4</option><option value="0.5">1/8</option><option value="0.25">1/16</option><option value="t8">1/8 triool</option><option value="t16">1/16 triool</option></select></label>
     <button id="trQuant" type="button" disabled>Kwantiseer</button>

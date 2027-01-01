@@ -1,4 +1,4 @@
-// KURG R3 v3 – Tracks-module (fase M1 + M2 + M3): multitrack-opname in een eigen tabblad.
+// KURG R3 v3 – Tracks-module (fase M1 + M2 + M3 + M4): multitrack-opname in een eigen tabblad.
 // Model: per track een klank (parameter-snapshot) + noten (MIDI in kwartnoten) + takes; mixer in Web Audio.
 // Opnemen: de geselecteerde track speelt live via de bestaande engine; de andere tracks zijn "bevroren":
 // offline gerenderd door kurg-render-worker.js (dezelfde ongewijzigde WASM) en afgespeeld als audio.
@@ -240,6 +240,7 @@
   async function start(rec) {
     if (mode !== 'idle' || !app) return;
     const t = cur(); if (rec && !t) { note('Maak eerst een track.'); return; }
+    if (rec && ed) closeEditor();                        // M4: opnemen = terug naar de tracklijst (nieuwe take)
     clampLoc(P.cyc); clampLoc(P.pun);
     const loop = locQ(P.cyc), pun = rec ? locQ(P.pun) : null;
     let region = null;                                   // M3: opnamegebied (null = hele track, zoals M1)
@@ -466,6 +467,7 @@
     const lim = maxQ(); $('trLimit').textContent = `max. ${Math.floor(lim / barQ())} maten · ${Math.round(Math.min(MAX_SEC, MAX_BARS * barQ() * qSec()))} s · ${P.tracks.length}/${MAX_TRACKS} tracks · geheugen ${memMB().toFixed(0)}/${RAM_MB()} MB${stats.rtf.length ? ` · render ${(stats.rtf.reduce((x, y) => x + y, 0) / stats.rtf.length).toFixed(2).replace('.', ',')}× realtime` : ''}`;
     $('trMVol').value = P.master; $('trMOut').textContent = dbTxt(P.master);
     for (const row of document.querySelectorAll('#trList .trk')) for (const el of row.querySelectorAll('button,input,select')) if (!el.classList.contains('live')) el.disabled = busy;
+    edUi();
   }
   function draw() {
     const ul = $('trList'); ul.textContent = '';
@@ -497,6 +499,8 @@
       const tkb = (txt, aria, fn) => { const b = el('button', { type: 'button', className: 'tkb', textContent: txt, disabled: !t.takes.length }, mix); b.setAttribute('aria-label', aria); b.addEventListener('click', fn); };
       tkb('✎', `Take hernoemen (${t.name})`, () => { const x = t.takes[t.take]; if (!x) return; const v = prompt('Naam van de take', x.name); if (v && v.trim()) { x.name = v.trim().slice(0, 40); save(); draw(); } });
       tkb('🗑', `Take verwijderen (${t.name})`, () => { const x = t.takes[t.take]; if (!x || !confirm(`${x.name} van ${t.name} verwijderen?`)) return; deleteTake(t, t.take); });
+      const eb = el('button', { type: 'button', className: 'edb', textContent: '✎ Bewerk' }, mix); eb.setAttribute('aria-label', `${t.name} bewerken (regio's en pianorol)`);
+      eb.addEventListener('click', () => openEditor(t.id, events(t).length ? 'reg' : 'roll'));
       const del = el('button', { type: 'button', className: 'del', textContent: 'Verwijder' }, mix);
       del.addEventListener('click', () => { if (!confirm(`${t.name} verwijderen?`)) return; P.tracks.splice(P.tracks.indexOf(t), 1); cache.delete(t.id); idbDel(t.id); if (P.sel === t.id) { P.sel = P.tracks.length ? P.tracks[0].id : null; if (P.sel) applySound(cur()); } save(); draw(); });
       ul.appendChild(li); void snd;
@@ -521,7 +525,265 @@
       if (!hd) { hd = document.createElement('i'); hd.className = 'ph'; cv.parentNode.appendChild(hd); }
       const span = +cv.dataset.span; hd.hidden = q < 0; if (q >= 0) hd.style.left = `calc(${Math.min(1, q / span) * 100}% - 1px)`;
     }
+    edHead(q);
   }
+
+  // ---------- bewerken (M4): regio's en pianorol ----------
+  // Werkt op de actieve take van één track. De eerste wijziging maakt een kopie-take ("· bewerkt"), zodat het origineel
+  // kiesbaar blijft; volgende wijzigingen in dezelfde sessie passen die kopie aan. Ongedaan maken/opnieuw: max. 60 stappen.
+  // Noten intern als { n, v, ch, q0, q1 }; overige berichten (CC, pitchbend) als { q, b } en bewegen mee met regio's.
+  let ed = null, clip = null;                  // clip = { len, notes, other } (relatief t.o.v. 0), blijft tussen tracks bewaard
+  const ED_GRIDS = { '1': 1, '0.5': 0.5, '0.25': 0.25, '0.125': 0.125, 't8': 1 / 3, 't16': 1 / 6 };
+  const NN = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'], isBlack = (n) => [1, 3, 6, 8, 10].includes(n % 12);
+  const noteName = (n) => NN[n % 12] + (Math.floor(n / 12) - 1);
+  function toNotes(ev) {
+    const notes = [], other = [], open = new Map();
+    for (const e of ev) {
+      const k = nkey(e.b);
+      if (isOn(e.b)) { const x = { n: e.b[1], v: e.b[2], ch: e.b[0] & 15, q0: e.q, q1: null }; notes.push(x); (open.get(k) || open.set(k, []).get(k)).push(x); }
+      else if (isOff(e.b)) { const l = open.get(k), x = l && l.shift(); if (x) x.q1 = Math.max(e.q, x.q0 + 1 / 64); }
+      else other.push({ q: e.q, b: e.b.slice() });
+    }
+    for (const x of notes) if (x.q1 == null) x.q1 = x.q0 + 0.25;
+    return { notes, other };
+  }
+  function fromNotes(notes, other) {
+    const ev = [];
+    for (const x of notes) { ev.push({ q: x.q0, b: [0x90 | x.ch, x.n, x.v], o: 2 }, { q: x.q1, b: [0x80 | x.ch, x.n, 0], o: 0 }); }
+    for (const e of other) ev.push({ q: e.q, b: e.b.slice(), o: 1 });
+    ev.sort((a, b) => a.q - b.q || a.o - b.o);                              // gelijke tijd: eerst note-off, dan CC, dan note-on
+    return ev.map((e) => ({ q: e.q, b: e.b }));
+  }
+  const edTrack = () => ed && P.tracks.find((t) => t.id === ed.tid);
+  const edGrid = () => ED_GRIDS[ed.grid] || 0.25;
+  function openEditor(id, m = 'reg') {
+    if (mode === 'rec' || mode === 'prep') return;
+    if (id !== P.sel) { if (mode !== 'idle') return; select(id); }
+    const t = P.tracks.find((x) => x.id === id); if (!t) return;
+    const d = toNotes(events(t));
+    ed = { tid: id, mode: m, notes: d.notes, other: d.other, sel: new Set(), undo: [], redo: [], forked: false, range: null, anchor: -1, grid: P.grid in ED_GRIDS ? P.grid : '0.25', view: null, drag: null };
+    let lo = 127, hi = 0; for (const x of ed.notes) { lo = Math.min(lo, x.n); hi = Math.max(hi, x.n); }
+    const mid = ed.notes.length ? Math.round((lo + hi) / 2) : 60;
+    ed.view = { q0: 0, span: Math.min(maxQ(), Math.max(4 * barQ(), Math.ceil((lastQ() + 0.001) / barQ()) * barQ())), top: Math.min(127, mid + 12) };
+    $('pTrk').classList.add('ed'); document.body.classList.add('trEdit'); $('pTrk').scrollTop = 0; $('trEd').hidden = false; $('trEdName').textContent = t.name; $('trEdName').style.color = t.color;
+    setEdMode(m);
+  }
+  function closeEditor() {
+    if (!ed) return; ed = null; $('trEd').hidden = true; $('pTrk').classList.remove('ed'); document.body.classList.remove('trEdit');
+    draw(); prefreeze(); dispatchEvent(new Event('resize'));
+  }
+  function setEdMode(m) {
+    ed.mode = m; ed.drag = null;
+    for (const [id, v] of [['trEdReg', 'reg'], ['trEdRoll', 'roll']]) { $(id).classList.toggle('on', m === v); $(id).setAttribute('aria-pressed', String(m === v)); }
+    for (const el of document.querySelectorAll('#trEd [data-m]')) el.hidden = el.dataset.m !== m;
+    if (m === 'roll' && ed.view.span > 8 * barQ()) ed.view.span = 4 * barQ();
+    edSize();
+    if (m === 'roll' && !ed.centered) {                                  // eerste keer: noten verticaal in beeld
+      ed.centered = true; const g = geo(); let lo = 127, hi = 0; for (const x of ed.notes) { lo = Math.min(lo, x.n); hi = Math.max(hi, x.n); }
+      ed.view.top = ed.notes.length ? Math.round((lo + hi) / 2 + g.rows / 2) : 60 + Math.round(g.rows / 2);
+      const first = ed.notes.length ? Math.min(...ed.notes.map((x) => x.q0)) : 0; ed.view.q0 = Math.floor(first / barQ()) * barQ();
+    }
+    edUi(); edDraw();
+  }
+  function edSize() {
+    if (!ed) return;
+    const cv = $('trEdCv'), pane = $('pTrk'), top = cv.getBoundingClientRect().top - pane.getBoundingClientRect().top + pane.scrollTop;
+    const h = Math.max(100, Math.min(560, pane.clientHeight - top - 8));
+    cv.style.height = h + 'px';
+  }
+  // Toestand vastleggen vóór een wijziging; schrijven = kopie-take maken (eerste keer) of die bijwerken.
+  const snap = () => JSON.stringify({ n: ed.notes, o: ed.other });
+  function edBegin() { ed.undo.push(snap()); if (ed.undo.length > 60) ed.undo.shift(); ed.redo = []; }
+  function edWrite() {
+    const t = edTrack(); if (!t) return;
+    const maxq = maxQ();
+    ed.notes = ed.notes.filter((x) => x.q0 >= 0 && x.q0 < maxq && x.n >= 0 && x.n <= 127);
+    for (const x of ed.notes) { x.q1 = Math.min(Math.max(x.q1, x.q0 + 1 / 64), maxq + TAIL_SEC / qSec()); x.v = Math.max(1, Math.min(127, Math.round(x.v))); }
+    ed.other = ed.other.filter((e) => e.q >= 0 && e.q < maxq);
+    const ev = fromNotes(ed.notes, ed.other);
+    if (!ed.forked || !t.takes[t.take] || t.takes[t.take].id !== ed.takeId) {
+      const base = t.takes[t.take]; addTake(t, { name: `${base ? base.name.replace(/ · bewerkt$/, '') : 'Take ' + (t.takes.length + 1)} · bewerkt`, ev }); ed.forked = true; ed.takeId = t.takes[t.take].id;
+    } else { t.takes[t.take].ev = ev; save(); }
+    edUi(); edDraw();
+  }
+  function edUndo(redo) {
+    const from = redo ? ed.redo : ed.undo, to = redo ? ed.undo : ed.redo; if (!from.length) return;
+    to.push(snap()); const s = JSON.parse(from.pop()); ed.notes = s.n; ed.other = s.o; ed.sel.clear(); edWrite();
+    note(redo ? 'Opnieuw uitgevoerd.' : 'Ongedaan gemaakt.');
+  }
+
+  // --- regio's: maatbereik [a, b) ---
+  // Knippen: noten die vóór a beginnen en erin doorlopen, worden bij a afgekapt; noten die in het bereik beginnen en
+  // erna doorlopen, worden bij b afgekapt. Zo blijft alles buiten het bereik ongewijzigd (zoals splitsen in Logic).
+  const rangeQ = () => ed.range ? [ed.range[0] * barQ(), (ed.range[1] + 1) * barQ()] : null;
+  function extract(a, b, remove) {
+    const keep = [], inN = [], inO = [];
+    for (const x of ed.notes) {
+      if (x.q0 >= a && x.q0 < b) { inN.push({ ...x, q0: x.q0 - a, q1: Math.min(x.q1, b) - a }); if (!remove) keep.push(x); }
+      else { if (remove && x.q0 < a && x.q1 > a) x.q1 = a; keep.push(x); }
+    }
+    const keepO = [];
+    for (const e of ed.other) { if (e.q >= a && e.q < b) { inO.push({ q: e.q - a, b: e.b.slice() }); if (!remove) keepO.push(e); } else keepO.push(e); }
+    if (remove) { ed.notes = keep; ed.other = keepO; }
+    return { len: b - a, notes: inN, other: inO };
+  }
+  function insert(c, at) {
+    for (const x of c.notes) ed.notes.push({ ...x, q0: x.q0 + at, q1: x.q1 + at });
+    for (const e of c.other) ed.other.push({ q: e.q + at, b: e.b.slice() });
+  }
+  function regOp(op) {
+    if (mode !== 'idle') return;
+    const r = rangeQ(), bars = ed.range ? ed.range[1] - ed.range[0] + 1 : 0, lab = ed.range ? `maat ${ed.range[0] + 1}${bars > 1 ? `–${ed.range[1] + 1}` : ''}` : '';
+    if (op === 'paste') {
+      if (!clip) { note('Klembord is leeg: kies eerst Knip of Kopieer.'); return; }
+      const at = r ? r[0] : 0; edBegin(); insert(clip, at); edWrite();
+      const nb = Math.round(clip.len / barQ()); ed.range = [Math.round(at / barQ()), Math.round(at / barQ()) + nb - 1]; edDraw();
+      note(`Geplakt op maat ${Math.round(at / barQ()) + 1} (${clip.notes.length} noten). Bestaande noten blijven staan.`); return;
+    }
+    if (!r) { note('Tik eerst op een maat (en eventueel op een tweede maat voor een bereik).'); return; }
+    if (op === 'copy') { clip = extract(r[0], r[1], false); note(`${lab} gekopieerd (${clip.notes.length} noten).`); edUi(); return; }
+    edBegin();
+    if (op === 'cut') { clip = extract(r[0], r[1], true); note(`${lab} geknipt (${clip.notes.length} noten). Tik op een maat en kies Plak, ook op een andere track.`); }
+    else if (op === 'del') { const c = extract(r[0], r[1], true); note(`${lab} gewist (${c.notes.length} noten).`); }
+    else if (op === 'dup') { const c = extract(r[0], r[1], false); if (r[1] >= maxQ()) { ed.undo.pop(); note('Geen ruimte meer na dit bereik.'); return; } insert(c, r[1]); ed.range = [ed.range[1] + 1, ed.range[1] + bars]; note(`${lab} gedupliceerd naar maat ${ed.range[0] + 1}.`); }
+    else if (op === 'left' || op === 'right') {
+      const d = op === 'left' ? -1 : 1; if (ed.range[0] + d < 0 || (ed.range[1] + 1 + d) * barQ() > maxQ() + 1e-9) { ed.undo.pop(); note('Kan niet verder verplaatsen.'); return; }
+      const c = extract(r[0], r[1], true); insert(c, r[0] + d * barQ()); ed.range = [ed.range[0] + d, ed.range[1] + d]; note(`Verplaatst naar maat ${ed.range[0] + 1}.`);
+    }
+    edWrite();
+  }
+
+  // --- pianorol ---
+  function geo() {
+    const cv = $('trEdCv'), w = cv.clientWidth || 600, h = cv.clientHeight || 200, kw = ed.mode === 'roll' ? 38 : 0, ruler = 16;
+    const rows = ed.mode === 'roll' ? Math.max(8, Math.floor((h - ruler) / Math.max(11, Math.min(18, (h - ruler) / 20)))) : 0;
+    const rowH = ed.mode === 'roll' ? (h - ruler) / rows : 0, ppq = (w - kw) / ed.view.span;
+    return { w, h, kw, ruler, rows, rowH, ppq,
+      x: (q) => kw + (q - ed.view.q0) * ppq, q: (x) => ed.view.q0 + (x - kw) / ppq,
+      y: (n) => ruler + (ed.view.top - n) * rowH, n: (y) => ed.view.top - Math.floor((y - ruler) / rowH) };
+  }
+  function clampView() {
+    const v = ed.view, total = Math.max(maxQ(), v.span);
+    v.span = Math.max(beatQ(), Math.min(total, v.span)); v.q0 = Math.max(0, Math.min(total - v.span, v.q0));
+    if (ed.mode === 'roll') { const g = geo(); v.top = Math.max(g.rows - 1, Math.min(127, Math.round(v.top))); }
+  }
+  function edDraw() {
+    if (!ed) return;
+    clampView();
+    const cv = $('trEdCv'), g = geo(), dpr = Math.min(2, devicePixelRatio || 1), t = edTrack(); if (!t) return;
+    cv.width = Math.round(g.w * dpr); cv.height = Math.round(g.h * dpr); const c = cv.getContext('2d'); c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    c.fillStyle = '#0d0e0f'; c.fillRect(0, 0, g.w, g.h);
+    const q1 = ed.view.q0 + ed.view.span;
+    if (ed.mode === 'roll') for (let n = ed.view.top; n > ed.view.top - g.rows; n--) { c.fillStyle = isBlack(n) ? '#121315' : '#191b1e'; c.fillRect(g.kw, g.y(n), g.w - g.kw, g.rowH); if (n % 12 === 0) { c.fillStyle = '#2b2e33'; c.fillRect(g.kw, g.y(n) + g.rowH - 1, g.w - g.kw, 1); } }
+    for (const [L, col] of [[locQ(P.cyc), 'rgba(240,182,74,.12)'], [locQ(P.pun), 'rgba(224,52,47,.16)']]) if (L) { c.fillStyle = col; c.fillRect(g.x(L[0]), g.ruler, (L[1] - L[0]) * g.ppq, g.h); }
+    const r = ed.mode === 'reg' && rangeQ(); if (r) { c.fillStyle = 'rgba(95,179,232,.22)'; c.fillRect(g.x(r[0]), 0, (r[1] - r[0]) * g.ppq, g.h); }
+    const gr = edGrid(), fine = gr * g.ppq >= 6;
+    for (let q = Math.floor(ed.view.q0 / gr) * gr; q <= q1 + 1e-9; q += gr) {
+      const bar = Math.abs(q / barQ() - Math.round(q / barQ())) < 1e-6, beat = Math.abs(q / beatQ() - Math.round(q / beatQ())) < 1e-6;
+      if (!bar && !beat && !fine) continue;
+      c.fillStyle = bar ? '#4a4e55' : beat ? '#2b2e33' : '#1f2125'; c.fillRect(Math.round(g.x(q)), g.ruler, 1, g.h);
+      if (bar) { c.fillStyle = '#a9adb3'; c.font = '11px system-ui,sans-serif'; c.fillText(String(Math.round(q / barQ()) + 1), g.x(q) + 3, 12); }
+    }
+    c.fillStyle = '#2b2e33'; c.fillRect(0, g.ruler - 1, g.w, 1);
+    if (ed.mode === 'roll') {
+      for (const x of ed.notes) {
+        if (x.q1 < ed.view.q0 || x.q0 > q1 || x.n > ed.view.top || x.n <= ed.view.top - g.rows) continue;
+        const s = ed.sel.has(x), X = g.x(x.q0), W = Math.max(3, (x.q1 - x.q0) * g.ppq - 1), Y = g.y(x.n) + 1, H = Math.max(3, g.rowH - 2);
+        c.globalAlpha = 0.45 + 0.55 * x.v / 127; c.fillStyle = s ? '#ffffff' : t.color; c.fillRect(X, Y, W, H); c.globalAlpha = 1;
+        if (s) { c.strokeStyle = t.color; c.lineWidth = 2; c.strokeRect(X + 1, Y + 1, W - 2, H - 2); }
+        if (W > 14) { c.fillStyle = 'rgba(0,0,0,.35)'; c.fillRect(X + W - 5, Y + 2, 2, H - 4); }
+      }
+      for (let n = ed.view.top; n > ed.view.top - g.rows; n--) { c.fillStyle = isBlack(n) ? '#222' : '#e8e8e8'; c.fillRect(0, g.y(n), g.kw - 2, g.rowH - (isBlack(n) ? 0 : 1)); if (n % 12 === 0 && g.rowH >= 9) { c.fillStyle = '#333'; c.font = `${Math.min(11, g.rowH - 1)}px system-ui,sans-serif`; c.fillText(noteName(n), 3, g.y(n) + g.rowH - 2); } }
+    } else {
+      let lo = 127, hi = 0; for (const x of ed.notes) { lo = Math.min(lo, x.n); hi = Math.max(hi, x.n); }
+      const rows = Math.max(12, hi - lo + 1), H = g.h - g.ruler - 6; c.fillStyle = t.color;
+      for (const x of ed.notes) { if (x.q1 < ed.view.q0 || x.q0 > q1) continue; const y = g.ruler + 3 + (hi - x.n + 0.5) / rows * H; c.fillRect(g.x(x.q0), y - 2, Math.max(2, (x.q1 - x.q0) * g.ppq), Math.max(3, H / rows - 1)); }
+    }
+    edHead(run ? posQ() : -1);
+  }
+  function edHead(q) {
+    if (!ed) return; const h = $('trEdPh'); $('trEdPos').textContent = fmtPos(Math.max(0, q)); if (q < 0) { h.hidden = true; return; }
+    const g = geo(), x = g.x(q); h.hidden = x < g.kw || x > g.w; h.style.left = `${x - 1}px`;
+  }
+  function edUi() {
+    if (!ed) return; const busy = mode !== 'idle';
+    $('trEdPlay').textContent = mode === 'play' ? '■' : '▶'; $('trEdPlay').disabled = mode === 'prep' || mode === 'rec'; $('trEdPlay').classList.toggle('on', mode === 'play');
+    $('trEdUndo').disabled = busy || !ed.undo.length; $('trEdRedo').disabled = busy || !ed.redo.length;
+    $('trEdPaste').disabled = busy || !clip;
+    for (const id of ['trEdCut', 'trEdCopy', 'trEdDel', 'trEdDup', 'trEdL', 'trEdR']) $(id).disabled = busy || !ed.range;
+    for (const id of ['trEdNDel', 'trEdQ', 'trEdVel']) $(id).disabled = busy || (!ed.sel.size && id !== 'trEdQ') || (id === 'trEdQ' && !ed.notes.length);
+    const s = [...ed.sel]; $('trEdVel').value = s.length ? Math.round(s.reduce((a, x) => a + x.v, 0) / s.length) : 100; $('trEdVelO').textContent = s.length ? $('trEdVel').value : '–';
+    $('trEdSel').textContent = ed.mode === 'reg' ? (ed.range ? `maat ${ed.range[0] + 1}${ed.range[1] > ed.range[0] ? '–' + (ed.range[1] + 1) : ''}` : 'geen maat') : (s.length === 1 ? `${noteName(s[0].n)} · ${fmtPos(s[0].q0)}` : `${s.length} noten`);
+    $('trEdGrid').value = ed.grid;
+  }
+  let prevT = 0;
+  function preview(n, v) { if (!app || !app.eng || mode !== 'idle') return; app.ctx.resume(); clearTimeout(prevT); app.panic(); app.eng.midi([0x90, n, v || 100]); prevT = setTimeout(() => app.eng && app.eng.midi([0x80, n, 0]), 220); }
+  function hit(g, px, py) {
+    const n = g.n(py), slop = 6;
+    let best = null;
+    for (const x of ed.notes) { if (x.n !== n) continue; const X0 = g.x(x.q0), X1 = Math.max(X0 + 3, g.x(x.q1)); if (px >= X0 - slop && px <= X1 + slop) { if (!best || Math.abs(px - (X0 + X1) / 2) < Math.abs(px - (g.x(best.q0) + g.x(best.q1)) / 2)) best = x; } }
+    if (!best) return null;
+    const X1 = g.x(best.q1), W = X1 - g.x(best.q0);
+    return { x: best, edge: W > 18 && px > X1 - Math.min(16, W * 0.35) };
+  }
+  function pDown(e) {
+    if (!ed) return; const cv = $('trEdCv'), b = cv.getBoundingClientRect(), px = e.clientX - b.left, py = e.clientY - b.top, g = geo();
+    cv.setPointerCapture && cv.setPointerCapture(e.pointerId); e.preventDefault();
+    const d = { id: e.pointerId, px, py, moved: false, q0: ed.view.q0, top: ed.view.top, kind: 'pan' };
+    if (ed.mode === 'roll' && mode === 'idle') {
+      if (px < g.kw) { if (py > g.ruler) preview(g.n(py)); d.kind = 'key'; }
+      else if (py > g.ruler) { const h = hit(g, px, py); if (h) {
+        if (!ed.sel.has(h.x)) { ed.sel.clear(); ed.sel.add(h.x); }
+        d.kind = h.edge ? 'len' : 'move'; d.note = h.x; d.orig = [...ed.sel].map((x) => ({ x, q0: x.q0, q1: x.q1, n: x.n })); d.snap = snap(); preview(h.x.n, h.x.v); edUi(); edDraw();
+      } }
+    }
+    ed.drag = d;
+  }
+  function pMove(e) {
+    const d = ed && ed.drag; if (!d || d.id !== e.pointerId) return;
+    const cv = $('trEdCv'), b = cv.getBoundingClientRect(), px = e.clientX - b.left, py = e.clientY - b.top, g = geo();
+    if (!d.moved && Math.hypot(px - d.px, py - d.py) < 7) return; d.moved = true;
+    if (d.kind === 'pan') { ed.view.q0 = d.q0 - (px - d.px) / g.ppq; if (ed.mode === 'roll') ed.view.top = d.top + Math.round((py - d.py) / g.rowH); edDraw(); return; }
+    if (d.kind === 'key') return;
+    const gr = edGrid(), dq = Math.round((px - d.px) / g.ppq / gr) * gr;
+    if (d.kind === 'move') {
+      const dn = -Math.round((py - d.py) / g.rowH), minQ0 = Math.min(...d.orig.map((o) => o.q0));
+      const dqq = Math.max(-minQ0, dq);
+      for (const o of d.orig) { o.x.q0 = o.q0 + dqq; o.x.q1 = o.q1 + dqq; o.x.n = Math.max(0, Math.min(127, o.n + dn)); }
+      if (dn !== d.dn && d.orig.length) { d.dn = dn; preview(d.note.n, d.note.v); }
+    } else for (const o of d.orig) o.x.q1 = Math.max(o.q0 + gr / 2, o.q1 + dq);
+    edDraw();
+  }
+  function pUp(e) {
+    const d = ed && ed.drag; if (!d || d.id !== e.pointerId) return; ed.drag = null;
+    const cv = $('trEdCv'), b = cv.getBoundingClientRect(), px = e.clientX - b.left, py = e.clientY - b.top, g = geo();
+    if (d.kind === 'move' || d.kind === 'len') {
+      if (d.moved && d.orig.some((o) => o.x.q0 !== o.q0 || o.x.q1 !== o.q1 || o.x.n !== o.n)) { ed.undo.push(d.snap); if (ed.undo.length > 60) ed.undo.shift(); ed.redo = []; edWrite(); }
+      edUi(); return;
+    }
+    if (d.moved || d.kind === 'key' || mode !== 'idle' || py < g.ruler && ed.mode === 'roll') { if (!d.moved && py < g.ruler && ed.mode === 'roll') { /* liniaal: niets */ } edDraw(); return; }
+    if (ed.mode === 'reg') {                                        // tik = maat kiezen; tweede tik = bereik
+      const bar = Math.floor(g.q(px) / barQ()); if (bar < 0 || bar * barQ() >= maxQ()) return;
+      if (ed.range && ed.range[0] === bar && ed.range[1] === bar) { ed.range = null; ed.anchor = -1; }
+      else if (ed.anchor >= 0 && ed.range && ed.range[0] === ed.range[1] && bar !== ed.anchor) { ed.range = [Math.min(ed.anchor, bar), Math.max(ed.anchor, bar)]; ed.anchor = -1; }
+      else { ed.range = [bar, bar]; ed.anchor = bar; }
+      edUi(); edDraw(); return;
+    }
+    if (ed.sel.size) { ed.sel.clear(); edUi(); edDraw(); return; }  // tik op leeg met selectie = deselecteren
+    const gr = edGrid(), q = Math.floor(g.q(px) / gr + 1e-9) * gr, n = g.n(py);
+    if (q < 0 || q >= maxQ() || n < 0 || n > 127) return;
+    edBegin(); const x = { n, v: 100, ch: 0, q0: q, q1: q + gr }; ed.notes.push(x); ed.sel.clear(); ed.sel.add(x); edWrite(); preview(n);
+    note(`Noot ${noteName(n)} op ${fmtPos(q)} toegevoegd.`);
+  }
+  function rollOp(op) {
+    if (mode !== 'idle') return;
+    if (op === 'all') { ed.sel = new Set(ed.notes); edUi(); edDraw(); return; }
+    if (op === 'del') { if (!ed.sel.size) return; edBegin(); const n = ed.sel.size; ed.notes = ed.notes.filter((x) => !ed.sel.has(x)); ed.sel.clear(); edWrite(); note(`${n} noot/noten gewist.`); return; }
+    if (op === 'q') { const list = ed.sel.size ? [...ed.sel] : ed.notes; if (!list.length) return; edBegin(); const gr = edGrid();
+      for (const x of list) { const L = x.q1 - x.q0, q = Math.max(0, Math.round(x.q0 / gr) * gr); x.q0 = q; x.q1 = q + Math.max(gr / 2, L); }
+      edWrite(); note(`${list.length} noten gekwantiseerd op ${$('trEdGrid').selectedOptions[0].textContent}.`); }
+  }
+  function edZoom(f) { const v = ed.view, mid = v.q0 + v.span / 2; v.span *= f; clampView(); v.q0 = mid - v.span / 2; edDraw(); }
 
   // ---------- bediening ----------
   function wire() {
@@ -551,7 +813,20 @@
     $('trClip').addEventListener('click', () => { $('trClip').hidden = true; });
     $('trNew').addEventListener('click', () => { if (mode !== 'idle' || (P.tracks.length && !confirm('Nieuw project? Alle tracks worden verwijderd.'))) return; P = blankProject(); cache.clear(); idbClear(); save(); applyMix(); draw(); note('Nieuw project.'); });
     document.addEventListener('visibilitychange', () => { if (document.hidden && mode !== 'idle') { stopAll(false); note('Gestopt: de app ging naar de achtergrond. Wat al is opgenomen, is bewaard.'); } });
-    let rt = 0; addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(() => { if (mode === 'idle') draw(); }, 200); });
+    let rt = 0; addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(() => { if (ed) { edSize(); edDraw(); } else if (mode === 'idle') draw(); }, 200); });
+    // M4: editor
+    const on = (id, f) => $(id).addEventListener('click', f);
+    on('trEdClose', closeEditor); on('trEdPlay', () => mode === 'play' ? stop() : start(false)); on('trEdReg', () => setEdMode('reg')); on('trEdRoll', () => setEdMode('roll'));
+    on('trEdUndo', () => edUndo(false)); on('trEdRedo', () => edUndo(true)); on('trEdZi', () => edZoom(0.5)); on('trEdZo', () => edZoom(2));
+    for (const [id, op] of [['trEdCut', 'cut'], ['trEdCopy', 'copy'], ['trEdPaste', 'paste'], ['trEdDel', 'del'], ['trEdDup', 'dup'], ['trEdL', 'left'], ['trEdR', 'right']]) on(id, () => regOp(op));
+    for (const [id, op] of [['trEdAll', 'all'], ['trEdNDel', 'del'], ['trEdQ', 'q']]) on(id, () => rollOp(op));
+    $('trEdGrid').addEventListener('change', () => { ed.grid = $('trEdGrid').value; edDraw(); });
+    $('trEdVel').addEventListener('input', () => { $('trEdVelO').textContent = $('trEdVel').value; });
+    $('trEdVel').addEventListener('change', () => { if (!ed || !ed.sel.size || mode !== 'idle') return; edBegin(); for (const x of ed.sel) x.v = +$('trEdVel').value; edWrite(); });
+    const cv = $('trEdCv'); cv.addEventListener('pointerdown', pDown); cv.addEventListener('pointermove', pMove); cv.addEventListener('pointerup', pUp);
+    cv.addEventListener('pointercancel', () => { if (ed && ed.drag && ed.drag.snap) { const s = JSON.parse(ed.drag.snap); ed.notes = s.n; ed.other = s.o; ed.sel.clear(); } if (ed) { ed.drag = null; edDraw(); } });
+    cv.addEventListener('wheel', (e) => { if (!ed) return; e.preventDefault(); const g = geo(); if (e.ctrlKey) edZoom(e.deltaY > 0 ? 1.25 : 0.8); else { ed.view.q0 += (e.deltaX || (e.shiftKey ? e.deltaY : 0)) / g.ppq; if (ed.mode === 'roll' && !e.shiftKey) ed.view.top -= Math.sign(e.deltaY); edDraw(); } }, { passive: false });
+    document.addEventListener('keydown', (e) => { if (!ed || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return; if ((e.key === 'Delete' || e.key === 'Backspace') && ed.mode === 'roll') { e.preventDefault(); rollOp('del'); } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); edUndo(e.shiftKey); } });
   }
 
   // ---------- opstart ----------
@@ -567,7 +842,7 @@
       note(P.tracks.length ? `Project geladen: ${P.tracks.length} track(s). De synth heeft de klank van de geselecteerde track.` : 'Tik op + Track om te beginnen.');
       prefreeze(); meters();
       const importTrack = (name, sound, ev) => { if (P.tracks.length >= MAX_TRACKS) return null; const t = newTrack(P.tracks.length, sound); t.name = name; P.tracks.push(t); addTake(t, { name: 'Import', ev }); draw(); prefreeze(); return t.id; };
-      window.__kurgTracks = { get project() { return P; }, get mode() { return mode; }, start, stop, select, elQ, locQ: () => ({ cyc: locQ(P.cyc), pun: locQ(P.pun) }), deleteTake, quantize: (g) => quantize(cur(), g), exportWav, posQ, cache, events, stats, fresh, mixDown, pcm, get bus() { return bus; }, get budgetMB() { return RAM_MB(); }, importTrack, get run() { return run; } };
+      window.__kurgTracks = { get project() { return P; }, get mode() { return mode; }, start, stop, select, elQ, openEditor, closeEditor, get ed() { return ed; }, get clip() { return clip; }, edGeo: () => geo(), regOp, rollOp, edUndo, toNotes, fromNotes, locQ: () => ({ cyc: locQ(P.cyc), pun: locQ(P.pun) }), deleteTake, quantize: (g) => quantize(cur(), g), exportWav, posQ, cache, events, stats, fresh, mixDown, pcm, get bus() { return bus; }, get budgetMB() { return RAM_MB(); }, importTrack, get run() { return run; } };
       ui();
     };
     if (window.__kurgApp) ready(); else addEventListener('kurg:ready', ready, { once: true });

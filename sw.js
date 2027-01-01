@@ -1,5 +1,5 @@
 // KURG R3 v3 – service worker. Precache van de volledige app-shell; cache-first, volledig offline.
-const VERSION = 'web-0.1.0-h2.1-da03afb09b';
+const VERSION = 'web-0.1.0-h2.1-7f87a23274';
 const CACHE = 'kurg-pwa-' + VERSION;
 const PRECACHE = ["./", "./index.html", "./app.js", "./tracks.js", "./manifest.webmanifest", "./kurg-host-worklet.js", "./kurg-render-worker.js", "./icons/apple-touch-icon-180.png", "./icons/icon-192.png", "./icons/icon-512-maskable.png", "./icons/icon-512.png"];
 self.addEventListener('install', (e) => {
