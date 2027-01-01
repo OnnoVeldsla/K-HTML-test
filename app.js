@@ -511,13 +511,17 @@ registerProcessor('kurg-rec', KurgRec);`;
   const fourcc = (s) => ((s.charCodeAt(0) << 24) | (s.charCodeAt(1) << 16) | (s.charCodeAt(2) << 8) | s.charCodeAt(3)) >>> 0;
   const xmlEsc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' }[c]));
   const numStr = (v) => { let s = String(v); if (/e/i.test(s)) s = v.toFixed(20).replace(/0+$/, '').replace(/\.$/, ''); return s; };
-  function buildAuPreset(presetName) {
-    const c = eng.control, snap = c.snapshot(), vals = snap.val;
-    const name = String(presetName || c.name()).replace(/[\u0000-\u001f\/\\:*?"<>|]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 32) || 'KURG preset';
+  function buildAuPreset(presetName) { const c = eng.control, snap = c.snapshot(); return presetFrom(presetName || c.name(), snap.val, snap.hold, c.slot()); }
+  // PWA-L1: zelfde preset uit een opgeslagen klank (Tracks: sound = { vals, hold, slot, name }), zonder de live synth te wijzigen.
+  function presetFrom(presetName, vals, hold, slot) {
+    const c = eng.control;
+    if (!vals || vals.length !== c.count) throw new Error(`klank heeft ${vals ? vals.length : 0} waarden, engine ${c.count}`);
+    hold = hold && hold.length === 32 ? Uint8Array.from(hold) : new Uint8Array(32); slot = Number.isInteger(slot) && slot >= 0 && slot <= 127 ? slot : 0;
+    const name = String(presetName || 'KURG preset').replace(/[\u0000-\u001f\/\\:*?"<>|]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 32) || 'KURG preset';
     const params = [];
     for (let i = 0; i < c.count; i++) { const id = c.spec(i).id; if (!id.startsWith('glob.')) params.push(`<PARAM id="${xmlEsc(id)}" value="${numStr(vals[i])}"/>`); }
     const lcd = name.replace(/[^\x20-\x7e]/g, ' ').slice(0, 8);
-    const xml = `<?xml version="1.0" encoding="UTF-8"?>\r\n<${AUP.tag} schema="${AUP.schema}" program="${c.slot()}" programName="${xmlEsc(lcd)}" formantHold="${b64.enc(snap.hold)}">`
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>\r\n<${AUP.tag} schema="${AUP.schema}" program="${slot}" programName="${xmlEsc(lcd)}" formantHold="${b64.enc(hold)}">`
       + params.join('') + `</${AUP.tag}>`;
     const x = new TextEncoder().encode(xml), state = new Uint8Array(9 + x.length), dv = new DataView(state.buffer);
     dv.setUint32(0, 0x21324356, true); dv.setUint32(4, x.length, true); state.set(x, 8);   // JUCE copyXmlToBinary: magic, lengte, XML, 0
@@ -538,7 +542,7 @@ registerProcessor('kurg-rec', KurgRec);`;
       log(true, `Logic-preset ${p.fileName}: ${p.params} parameters`);
     } catch (e) { say('Logic-preset maken mislukt: ' + e.message); log(false, 'logic-preset: ' + e.message); }
   });
-  window.__kurgPreset = { build: (n) => buildAuPreset(n) };
+  window.__kurgPreset = { build: (n) => buildAuPreset(n), fromSound: (n, s) => presetFrom(n || (s && s.name), s && s.vals, s && s.hold, s && s.slot), folder: AUP.folder };
 
   // Status (4 Hz, gepauzeerd op achtergrond of als Info verborgen is)
   let worst = 0, last = null;
