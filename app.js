@@ -44,17 +44,27 @@
     for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) $(id).addEventListener(ev, stop);
   }
 
-  // Toetsenbord: 2 octaven, multi-touch, glissando per pointerId
+  // Toetsenbord (C6): 1-4 octaven afhankelijk van de beschikbare breedte (witte toets ≈ 52 px), of vast via Info.
+  // Multi-touch, glissando per pointerId. Opbouw opnieuw bij formaatwijziging; vastgehouden noten worden eerst losgelaten.
   const kb = $('kb'); const black = new Set([1, 3, 6, 8, 10]);
-  const whites = []; const keys = [];
-  for (let i = 0; i < 25; i++) if (!black.has(i % 12)) whites.push(i);
-  for (let i = 0; i < 25; i++) {
-    const k = document.createElement('div'); k.dataset.i = i; k.setAttribute('aria-hidden', 'true');
-    if (black.has(i % 12)) {
-      k.className = 'b'; const left = whites.indexOf(i - 1) + 1;
-      k.style.left = `calc(${(left / whites.length) * 100}% - ${(0.6 / whites.length) * 50}%)`; k.style.width = `${(0.6 / whites.length) * 100}%`;
-    } else k.className = 'w';
-    keys.push(k); kb.appendChild(k);
+  let keys = [], kbOct = 0;
+  const KEY_TARGET = 52;
+  const wantOct = () => settings.kbOct || Math.max(1, Math.min(4, Math.round((kb.clientWidth || innerWidth) / (7 * KEY_TARGET))));
+  function buildKb(force) {
+    const n = wantOct(); if (!force && n === kbOct) return; kbOct = n;
+    if (typeof pointers !== 'undefined' && pointers.size) panic();
+    kb.textContent = ''; keys = [];
+    const count = 12 * n + 1, whites = [];
+    for (let i = 0; i < count; i++) if (!black.has(i % 12)) whites.push(i);
+    for (let i = 0; i < count; i++) {
+      const k = document.createElement('div'); k.dataset.i = i; k.setAttribute('aria-hidden', 'true');
+      if (black.has(i % 12)) {
+        k.className = 'b'; const left = whites.indexOf(i - 1) + 1;
+        k.style.left = `calc(${(left / whites.length) * 100}% - ${(0.6 / whites.length) * 50}%)`; k.style.width = `${(0.6 / whites.length) * 100}%`;
+      } else k.className = 'w';
+      keys.push(k); kb.appendChild(k);
+    }
+    kb.dataset.oct = n; labelKeys();
   }
   function labelKeys() { for (const k of keys) if (k.className.startsWith('w')) { const i = +k.dataset.i; k.textContent = i % 12 === 0 ? `C${settings.oct + Math.floor(i / 12)}` : ''; } }
   const noteOf = (k) => 12 * (settings.oct + 1) + (+k.dataset.i);
@@ -69,6 +79,11 @@
   kb.addEventListener('pointerdown', (e) => { e.preventDefault(); try { kb.setPointerCapture(e.pointerId); } catch {} press(e.pointerId, keyAt(e.clientX, e.clientY)); });
   kb.addEventListener('pointermove', (e) => { if (pointers.has(e.pointerId)) press(e.pointerId, keyAt(e.clientX, e.clientY)); });
   for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) kb.addEventListener(ev, (e) => press(e.pointerId, null));
+  buildKb(true);
+  if (window.ResizeObserver) { let raf = 0; new ResizeObserver(() => { cancelAnimationFrame(raf); raf = requestAnimationFrame(() => buildKb(false)); }).observe(kb); }
+  else addEventListener('resize', () => buildKb(false));
+  $('kbOct').value = String(settings.kbOct || 0);
+  $('kbOct').addEventListener('change', () => { settings.kbOct = +$('kbOct').value; saveSettings(); buildKb(true); });
   for (const el of [kb, $('wheel')]) for (const ev of ['touchstart', 'touchmove']) el.addEventListener(ev, (e) => e.preventDefault(), { passive: false });
   document.addEventListener('gesturestart', (e) => e.preventDefault());
   document.addEventListener('dblclick', (e) => e.preventDefault(), { passive: false });
