@@ -1,4 +1,4 @@
-// KURG R3 v3 – Tracks-module (fase M1 + M2): multitrack-opname in een eigen tabblad.
+// KURG R3 v3 – Tracks-module (fase M1 + M2 + M3): multitrack-opname in een eigen tabblad.
 // Model: per track een klank (parameter-snapshot) + noten (MIDI in kwartnoten) + takes; mixer in Web Audio.
 // Opnemen: de geselecteerde track speelt live via de bestaande engine; de andere tracks zijn "bevroren":
 // offline gerenderd door kurg-render-worker.js (dezelfde ongewijzigde WASM) en afgespeeld als audio.
@@ -7,7 +7,7 @@
 (() => {
   'use strict';
   const $ = (id) => document.getElementById(id);
-  const MAX_TRACKS = 8, MAX_BARS = 64, MAX_SEC = 180, TAIL_SEC = 3, MAX_TAKES = 8;
+  const MAX_TRACKS = 8, MAX_BARS = 64, MAX_SEC = 180, TAIL_SEC = 3, MAX_TAKES = 16;
   const COLORS = ['#e45d72', '#5fb3e8', '#8fd16a', '#f0b64a', '#b58cf0', '#4fd1c5', '#f08a5d', '#d6d6d6'];
   const GRIDS = { '1': 1, '0.5': 0.5, '0.25': 0.25, 't8': 1 / 3, 't16': 1 / 6 };
   let app = null, wasm = null, worker = null, wid = 0; const waits = new Map();
@@ -20,13 +20,18 @@
 
   // ---------- project ----------
   const newTrack = (i, sound) => ({ id: uid(), name: `Track ${i + 1}`, color: COLORS[i % COLORS.length], sound, vol: 0.8, pan: 0, mute: false, solo: false, takes: [], take: -1 });
-  const blankProject = () => ({ v: 2, master: 1, bpm: 120, num: 4, den: 4, click: true, countIn: 1, grid: '0.25', tracks: [], sel: null });
+  const blankProject = () => ({ v: 3, master: 1, bpm: 120, num: 4, den: 4, click: true, countIn: 1, grid: '0.25', tracks: [], sel: null,
+    cyc: { on: false, l: 1, r: 5 }, pun: { on: false, l: 2, r: 3 } });   // M3: locators in maatnummers (r = begin van de maat ná het gebied)
   const cur = () => P.tracks.find((t) => t.id === P.sel) || null;
   const events = (t) => (t && t.take >= 0 && t.takes[t.take]) ? t.takes[t.take].ev : [];
   const barQ = () => P.num * 4 / P.den;                                   // kwartnoten per maat
   const beatQ = () => 4 / P.den;                                          // kwartnoten per tel
   const qSec = () => 60 / P.bpm;
   const maxQ = () => Math.min(MAX_BARS * barQ(), MAX_SEC / qSec());
+  // M3: cycle- en punchgebied in kwartnoten; null = uit of ongeldig
+  const maxBars = () => Math.max(1, Math.floor(maxQ() / barQ() + 1e-9));
+  function locQ(L) { if (!L || !L.on) return null; const a = (L.l - 1) * barQ(), b = Math.min((L.r - 1) * barQ(), maxQ()); return b > a + 1e-9 ? [a, b] : null; }
+  function clampLoc(L) { const m = maxBars(); L.l = Math.min(m, Math.max(1, Math.round(+L.l) || 1)); L.r = Math.min(m + 1, Math.max(L.l + 1, Math.round(+L.r) || L.l + 1)); }
   const lastQ = () => Math.max(0, ...P.tracks.map((t) => { const ev = events(t); return ev.length ? ev[ev.length - 1].q : 0; }));
 
   // ---------- opslag (eigen IndexedDB, los van de opnames) ----------
@@ -173,9 +178,10 @@
     if (!run) return;
     const ac = app.ctx, cb = clickBufs(ac.sampleRate), horizon = ac.currentTime + 0.6;
     while (true) {
-      const k = run.clickK, q = k * beatQ(), at = run.T0 + q * qSec();
-      if (at > horizon || q > run.endQ || (k >= 0 && !P.click)) break;   // zonder metronoom: alleen aftellen
-      if (at >= ac.currentTime - 0.01) { const s = ac.createBufferSource(); s.buffer = (Math.round(q / beatQ()) % P.num === 0) ? cb.hi : cb.lo; s.connect(run.clickGain); s.start(Math.max(at, ac.currentTime)); }
+      const k = run.clickK, e = k * beatQ(), at = run.T0 + e * qSec(), q = songQ(run, e);
+      if (at > horizon || (!run.loop && q > run.endQ) || (k >= 0 && !P.click)) break;   // zonder metronoom: alleen aftellen
+      const hi = e < 0 ? (((k % P.num) + P.num) % P.num === 0) : Math.abs(q / barQ() - Math.round(q / barQ())) < 1e-6;
+      if (at >= ac.currentTime - 0.01) { const s = ac.createBufferSource(); s.buffer = hi ? cb.hi : cb.lo; s.connect(run.clickGain); s.start(Math.max(at, ac.currentTime)); }
       run.clickK++;
     }
   }
@@ -199,92 +205,178 @@
     clk.src = 'currentTime';
     return ct + Math.min(0.05, (now - clk.pt) / 1000) - lat;
   }
-  const posQ = () => run ? (heardNow() - run.T0) / qSec() : 0;
+  // M3: run.T0 = context-tijd waarop 'verstreken' e = 0 klinkt (= songpositie run.startQ). Met cycle wordt e gevouwen
+  // in [a, b): songQ = a + (e mod L); ronde = floor(e / L). Negatieve e = aftellen.
+  const elQ = () => run ? (heardNow() - run.T0) / qSec() : 0;
+  function songQ(r, e) { if (!r.loop) return r.startQ + e; const [a, b] = r.loop, L = b - a; return e < 0 ? a + e : a + (e - Math.floor(e / L) * L); }
+  const passOf = (r, e) => r.loop && e > 0 ? Math.floor(e / (r.loop[1] - r.loop[0])) : 0;
+  const posQ = () => run ? songQ(run, elQ()) : 0;
+
+  // Afspeelbronnen: per bron een lijst segmenten [s, e) in songtijd. Zonder cycle één keer ingepland vanaf startQ;
+  // met cycle per ronde opnieuw (AudioBufferSourceNode.start(when, offset, duur)), vooruit tot ~1 s.
+  function schedule(r, horizon) {
+    const ac = app.ctx, sec = qSec();
+    const play = (src, when, s, e) => {
+      let off = s * sec, dur = Number.isFinite(e) ? (e - s) * sec : Infinity;
+      if (when < ac.currentTime) { const d = ac.currentTime - when; when += d; off += d; dur -= d; }
+      if (dur <= 0.002 || off >= src.buf.duration) return;
+      const n = ac.createBufferSource(); n.buffer = src.buf; n.connect(src.dest);
+      Number.isFinite(dur) ? n.start(when, off, dur) : n.start(when, off);
+      r.srcs.add(n); n.onended = () => { r.srcs.delete(n); try { n.disconnect(); } catch {} };
+    };
+    if (!r.loop) {
+      if (r.sched) return; r.sched = true;
+      for (const src of r.play) for (const [s0, e0] of src.segs) { const s = Math.max(s0, r.startQ); if (e0 > s) play(src, r.T0 + (s - r.startQ) * sec, s, e0); }
+      return;
+    }
+    const [a, b] = r.loop, L = b - a;
+    while (r.T0 + r.passK * L * sec < horizon) {
+      for (const src of r.play) for (const [s0, e0] of src.segs) { const s = Math.max(s0, a), e = Math.min(e0, b); if (e > s) play(src, r.T0 + (r.passK * L + s - a) * sec, s, e); }
+      r.passK++;
+    }
+  }
 
   // ---------- transport ----------
   async function start(rec) {
     if (mode !== 'idle' || !app) return;
     const t = cur(); if (rec && !t) { note('Maak eerst een track.'); return; }
+    clampLoc(P.cyc); clampLoc(P.pun);
+    const loop = locQ(P.cyc), pun = rec ? locQ(P.pun) : null;
+    let region = null;                                   // M3: opnamegebied (null = hele track, zoals M1)
+    if (pun) { region = loop ? [Math.max(pun[0], loop[0]), Math.min(pun[1], loop[1])] : pun; if (region[1] <= region[0]) { note('Punch-gebied ligt buiten de cycle: pas de maten aan.'); return; } }
+    else if (rec && loop) region = loop;
+    if (P.cyc.on && !loop) { note('Cycle-gebied is leeg of ligt voorbij de projectlengte.'); return; }
     commitSound(); mode = 'prep'; ui(); clearTimeout(preT);
     try {
       await app.ctx.resume(); setupBus();
       const list = P.tracks.filter((x) => !(rec && x.id === t.id) && events(x).length);
+      const base = rec ? events(t).slice() : [];
+      const own = rec && region && base.length ? t : null;   // eigen track buiten het punchgebied hoorbaar (zoals Logic)
       const label = rec ? 'Begeleiding voorbereiden' : 'Tracks voorbereiden';
-      for (let i = 0; i < list.length; i++) { if (!fresh(list[i])) note(`${label} ${i + 1}/${list.length}: ${list[i].name}`); await ensureFrozen(list[i], label); }
+      const need = own ? list.concat([own]) : list;
+      for (let i = 0; i < need.length; i++) { if (!fresh(need[i])) note(`${label} ${i + 1}/${need.length}: ${need[i].name}`); await ensureFrozen(need[i], label); }
       if (!rec && !list.length) { note('Nog niets opgenomen. Kies een track en tik op ● Opnemen.'); mode = 'idle'; ui(); return; }
       const ac = app.ctx, total = list.reduce((a, x) => a + cache.get(x.id).frames * 8, 0), len = Math.max(0, ...list.map((x) => cache.get(x.id).frames));
       const mixed = total > RAM_MB() * 1048576;
-      const srcs = [];
+      const all = [[-Infinity, Infinity]], play = [], nodes = [];
       if (mixed) {
         note(`${label}: mix maken (${list.length} tracks)…`);
         const b = new AudioBuffer({ numberOfChannels: 2, length: len, sampleRate: ac.sampleRate }); await mixDown(list, len, false, { L: b.getChannelData(0), R: b.getChannelData(1) });   // direct in de buffer: geen kopie
-        srcs.push({ buf: b });
-      } else for (const x of list) srcs.push({ t: x, buf: await bufferOf(x) });
-      const lead = rec ? P.countIn * barQ() * qSec() : 0, T0 = ac.currentTime + 0.15 + lead;
-      const endQ = rec ? maxQ() : Math.min(maxQ() + TAIL_SEC / qSec(), len / ac.sampleRate / qSec());
-      run = { T0, nodes: [], srcs: [], rec, track: t, captured: [], endQ, clickK: rec ? -Math.round(P.countIn * P.num) : 0, clickGain: ac.createGain(), mixed };
-      run.clickGain.connect(ac.destination);
-      for (const s of srcs) {
-        const src = ac.createBufferSource(); src.buffer = s.buf;
-        if (s.t) { const n = chain(ac, s.t, bus.master); n.t = s.t; n.an = ac.createAnalyser(); n.an.fftSize = 512; n.p.connect(n.an); src.connect(n.g); run.nodes.push(n); }
-        else src.connect(bus.master);
-        src.start(T0); run.srcs.push(src);
+        play.push({ buf: b, dest: bus.master, segs: all });
+      } else for (const x of list) {
+        const n = chain(ac, x, bus.master); n.t = x; n.an = ac.createAnalyser(); n.an.fftSize = 512; n.p.connect(n.an); nodes.push(n);
+        play.push({ buf: await bufferOf(x), dest: n.g, segs: all });
       }
+      if (own) play.push({ buf: await bufferOf(own), dest: bus.liveG, segs: [[-Infinity, region[0]], [region[1], Infinity]] });
+      const startQ = loop ? loop[0] : (pun ? Math.max(0, pun[0] - barQ()) : 0);   // punch zonder cycle: 1 maat voorloop
+      const lead = rec ? P.countIn * barQ() * qSec() : 0, T0 = ac.currentTime + 0.15 + lead;
+      const endQ = rec ? (pun && !loop ? Math.min(maxQ(), pun[1] + barQ()) : maxQ()) : Math.min(maxQ() + TAIL_SEC / qSec(), len / ac.sampleRate / qSec());
+      run = { T0, startQ, loop, region, base, nodes, srcs: new Set(), play, passK: 0, sched: false, rec, track: t, captured: [], endQ,
+        clickK: rec ? -Math.round(P.countIn * P.num) : 0, clickGain: ac.createGain(), mixed };
+      run.clickGain.connect(ac.destination);
+      schedule(run, ac.currentTime + 1);
       if (rec) {
         run.track.sound = snapshot();
-        run.trT = setTimeout(() => { if (run) app.eng.transport({ bpm: P.bpm, playing: true, ppq: 0 }); }, Math.max(0, (T0 - ac.currentTime) * 1000));
+        run.trT = setTimeout(() => { if (run) app.eng.transport({ bpm: P.bpm, playing: true, ppq: startQ }); }, Math.max(0, (T0 - ac.currentTime) * 1000));
       }
       mode = rec ? 'rec' : 'play';
-      { const h = heardNow(); app.log(null, `tracks: ${rec ? 'opname' : 'afspelen'} klok=${clk.src} ctx=${ac.currentTime.toFixed(3)} gehoord=${h.toFixed(3)} T0=${T0.toFixed(3)} latentie=${((ac.outputLatency || 0) + (ac.baseLatency || 0)).toFixed(3)} ${mixed ? 'backing-mix' : list.length + ' losse tracks'} ${(total / 1048576).toFixed(0)} MB`); }
+      { const h = heardNow(); app.log(null, `tracks: ${rec ? 'opname' : 'afspelen'} klok=${clk.src} ctx=${ac.currentTime.toFixed(3)} gehoord=${h.toFixed(3)} T0=${T0.toFixed(3)} latentie=${((ac.outputLatency || 0) + (ac.baseLatency || 0)).toFixed(3)} ${mixed ? 'backing-mix' : list.length + ' losse tracks'} ${(total / 1048576).toFixed(0)} MB${loop ? ` cycle ${loop[0]}–${loop[1]}` : ''}${region ? ` gebied ${region[0]}–${region[1]}` : ''}`); }
       run.timer = setInterval(tick, 50); tick(); ui(); meters();
-      note(rec ? (P.countIn ? `Aftellen… opnemen op ${t.name}` : `Opnemen op ${t.name}`) : (mixed ? 'Afspelen (begeleiding als één mix: geheugenbudget)' : 'Afspelen'));
+      const where = region ? (pun ? ` (punch maat ${P.pun.l}–${P.pun.r})` : ` (cycle maat ${P.cyc.l}–${P.cyc.r}: elke ronde = take)`) : '';
+      note(rec ? (P.countIn ? `Aftellen… opnemen op ${t.name}${where}` : `Opnemen op ${t.name}${where}`) : (mixed ? 'Afspelen (begeleiding als één mix: geheugenbudget)' : 'Afspelen') + (loop && !rec ? ` · cycle maat ${P.cyc.l}–${P.cyc.r}` : ''));
     } catch (e) { note('Starten mislukt: ' + e.message); app.log(false, 'tracks: ' + e.message); stopAll(true); }
   }
   function tick() {
     if (!run) return;
-    scheduleClicks();
-    const q = posQ();
-    $('trPos').textContent = fmtPos(Math.max(0, q));
-    if (mode === 'rec' && q >= 0 && /Aftellen/.test($('trNote').textContent)) note(`Opnemen op ${run.track.name}`);
-    if (q >= run.endQ) stop();
+    schedule(run, app.ctx.currentTime + 1); scheduleClicks();
+    const e = elQ(), q = songQ(run, e);
+    $('trPos').textContent = fmtPos(Math.max(0, q)) + (run.loop && e >= 0 ? ` ↻${passOf(run, e) + 1}` : '');
+    if (mode === 'rec' && e >= 0 && /Aftellen/.test($('trNote').textContent)) note($('trNote').textContent.replace('Aftellen… o', 'O'));
+    if (!run.loop && q >= run.endQ) stop();
     drawHead(q);
   }
   function stopAll(silent) {
     if (!run) { mode = 'idle'; ui(); return; }
     clearInterval(run.timer); clearTimeout(run.trT);
-    for (const s of run.srcs) { try { s.stop(); } catch {} }
+    const endE = Math.max(0, elQ());
+    for (const s of run.srcs) { try { s.onended = null; s.stop(); s.disconnect(); } catch {} }
     for (const n of run.nodes) { try { n.g.disconnect(); n.p.disconnect(); n.an.disconnect(); } catch {} }
     cancelAnimationFrame(meterRaf);
     try { run.clickGain.disconnect(); } catch {}
     const r = run; run = null; mode = 'idle';
-    if (r.rec) { app.eng.transport({ bpm: P.bpm, playing: false, ppq: -1 }); finishTake(r); }
+    if (r.rec) { app.eng.transport({ bpm: P.bpm, playing: false, ppq: -1 }); finishTake(r, endE); }
     app.panic(); ui(); draw(); drawHead(-1); prefreeze();
     if (!silent && !r.rec) note('Gestopt.');
   }
   const stop = () => stopAll(false);
 
   // Opname: alle kanaalberichten naar de engine (toetsenbord, modwiel, Web MIDI), getimed op wat je hoort.
+  // M3: opgeslagen als verstreken tijd e; ronde en songpositie worden pas bij stop bepaald.
   function onMidi(a) {
     if (mode !== 'rec' || !run) return;
     const b = Array.from(a); if (!b.length || b[0] < 0x80 || b[0] >= 0xF0) return;
     if ((b[0] & 0xF0) === 0xB0 && b[1] >= 120) return;                  // all-notes-off e.d. niet opnemen
-    let q = posQ(); if (!Number.isFinite(q)) { app.log(false, 'tracks: ongeldige tijd, noot overgeslagen'); return; } if (q < 0) q = 0;                                    // tijdens aftellen gespeeld = op tel 1
-    if (q >= run.endQ) return;
-    run.captured.push({ q, b });
+    let e = elQ(); if (!Number.isFinite(e)) { app.log(false, 'tracks: ongeldige tijd, noot overgeslagen'); return; } if (e < 0) e = 0;   // tijdens aftellen gespeeld = op de eerste tel
+    if (!run.loop && songQ(run, e) >= run.endQ) return;
+    run.captured.push({ e, b });
   }
-  function finishTake(r) {
-    const ev = r.captured.slice(), endQ = Math.max(0, Math.min(r.endQ, posQ()));
-    const open = new Map();                                               // noten die nog klinken: afsluiten bij stop
-    for (const e of ev) { const s = e.b[0] & 0xF0, k = (e.b[0] & 15) * 128 + e.b[1]; if (s === 0x90 && e.b[2] > 0) open.set(k, (open.get(k) || 0) + 1); else if (s === 0x80 || (s === 0x90 && e.b[2] === 0)) { const c = (open.get(k) || 0) - 1; c > 0 ? open.set(k, c) : open.delete(k); } }
-    const lastQ0 = ev.length ? ev[ev.length - 1].q : 0;
-    for (const [k, c] of open) for (let i = 0; i < c; i++) ev.push({ q: Math.max(endQ, lastQ0), b: [0x80 | (k >> 7), k & 127, 0] });
-    ev.sort((x, y) => x.q - y.q);
-    const notes = ev.filter((e) => (e.b[0] & 0xF0) === 0x90 && e.b[2] > 0).length;
-    if (!notes) { note('Geen noten gespeeld; er is geen take gemaakt.'); return; }
-    const t = r.track; addTake(t, { name: `Take ${t.takes.length + 1}`, ev });
-    const first = ev.find((e) => (e.b[0] & 0xF0) === 0x90 && e.b[2] > 0).q;
-    note(`${t.name}: ${notes} noten opgenomen, eerste op ${fmtPos(first)}, opname tot ${fmtPos(endQ)}.`);
-    app.log(true, `tracks: take ${t.name} ${notes} noten, eerste ${first.toFixed(3)} kwart, klok ${clk.src}${clk.bad ? ` (outputTimestamp ${clk.bad}× verworpen)` : ''}`);
+  const isOn = (b) => (b[0] & 0xF0) === 0x90 && b[2] > 0, isOff = (b) => (b[0] & 0xF0) === 0x80 || ((b[0] & 0xF0) === 0x90 && b[2] === 0);
+  const nkey = (b) => (b[0] & 15) * 128 + b[1];
+  // Eén ronde (of de hele opname) → events in songtijd, beperkt tot het opnamegebied. Noten die aan het eind nog klinken,
+  // worden afgesloten; note-offs zonder bijbehorende note-on (noot uit de vorige ronde of van vóór punch-in) vervallen.
+  function passEvents(evs, q0, q1, region) {
+    const lo = region ? region[0] : -Infinity, hi = region ? Math.min(region[1], q1) : q1, open = new Map(), out = [];
+    for (const x of evs) {
+      const q = x.q, b = x.b;
+      if (isOn(b)) { if (q < lo || q >= hi) continue; const k = nkey(b); open.set(k, (open.get(k) || 0) + 1); out.push({ q, b: b.slice() }); }
+      else if (isOff(b)) { const k = nkey(b), c = open.get(k) || 0; if (!c) continue; c > 1 ? open.set(k, c - 1) : open.delete(k); out.push({ q: Math.min(q, hi), b: b.slice() }); }
+      else if (q >= lo && q < hi) out.push({ q, b: b.slice() });
+    }
+    const endQ = Math.max(hi === Infinity ? q1 : hi, q0);
+    for (const [k, c] of open) for (let i = 0; i < c; i++) out.push({ q: Math.max(endQ, out.length ? out[out.length - 1].q : q0), b: [0x80 | (k >> 7), k & 127, 0] });
+    return out.sort((x, y) => x.q - y.q);
+  }
+  // Basis-take buiten [a, b) behouden: noten die erin beginnen vervallen, noten die erin doorlopen worden bij a afgekapt.
+  function outside(base, a, b) {
+    const out = [], open = new Map();
+    for (const x of base) {
+      const k = nkey(x.b);
+      if (isOn(x.b)) { const keep = x.q < a || x.q >= b; (open.get(k) || open.set(k, []).get(k)).push(keep ? x.q : null); if (keep) out.push({ q: x.q, b: x.b.slice() }); }
+      else if (isOff(x.b)) { const l = open.get(k), s = l && l.shift(); if (s === undefined) { if (x.q < a || x.q >= b) out.push({ q: x.q, b: x.b.slice() }); } else if (s !== null) out.push({ q: s < a ? Math.min(x.q, a) : x.q, b: x.b.slice() }); }
+      else if (x.q < a || x.q >= b) out.push({ q: x.q, b: x.b.slice() });
+    }
+    for (const [k, l] of open) for (const s of l) if (s !== null && s < a) out.push({ q: a, b: [0x80 | (k >> 7), k & 127, 0] });
+    return out.sort((x, y) => x.q - y.q);
+  }
+  function finishTake(r, endE) {
+    const t = r.track, passes = [];
+    if (!r.loop) {
+      const ev = r.captured.map((x) => ({ q: r.startQ + x.e, b: x.b }));
+      passes.push({ n: 0, ev: passEvents(ev, r.startQ, Math.min(r.endQ, Math.max(r.startQ + endE, ev.length ? ev[ev.length - 1].q : 0)), r.region) });
+    } else {
+      const [a, b] = r.loop, L = b - a, last = passOf(r, endE);
+      for (let k = 0; k <= last; k++) {
+        const ev = r.captured.filter((x) => x.e >= k * L - 1e-9 && (x.e < (k + 1) * L || isOff(x.b))).map((x) => ({ q: a + x.e - k * L, b: x.b }));
+        passes.push({ n: k, ev: passEvents(ev, a, k === last ? Math.min(b, a + endE - k * L) : b, r.region) });
+      }
+    }
+    const made = [];
+    for (const p of passes) {
+      const notes = p.ev.filter((x) => isOn(x.b)).length; if (!notes) continue;
+      const ev = r.region ? outside(r.base, r.region[0], r.region[1]).concat(p.ev).sort((x, y) => x.q - y.q) : p.ev;
+      const tag = r.loop ? ` · ronde ${p.n + 1}` : (r.region ? ` · punch ${P.pun.l}–${P.pun.r}` : '');
+      made.push({ notes, first: p.ev.find((x) => isOn(x.b)).q }); addTake(t, { name: `Take ${t.takes.length + 1}${tag}`, ev });
+    }
+    if (!made.length) { note(r.region ? 'Geen noten in het opnamegebied gespeeld; er is geen take gemaakt.' : 'Geen noten gespeeld; er is geen take gemaakt.'); return; }
+    const n = made.reduce((s, x) => s + x.notes, 0), endQ = songQ(r, endE);
+    note(made.length > 1 ? `${t.name}: ${made.length} takes opgenomen (${n} noten). De laatste ronde is actief; kies een andere in de takelijst.`
+      : `${t.name}: ${n} noten opgenomen, eerste op ${fmtPos(made[0].first)}${r.loop ? '' : `, opname tot ${fmtPos(endQ)}`}.${r.region && r.base.length ? ' Buiten het gebied is de vorige take behouden.' : ''}`);
+    app.log(true, `tracks: ${made.length} take(s) ${t.name} ${n} noten, eerste ${made[0].first.toFixed(3)} kwart, klok ${clk.src}${clk.bad ? ` (outputTimestamp ${clk.bad}× verworpen)` : ''}`);
+  }
+  function deleteTake(t, i) {
+    if (!t.takes[i]) return; t.takes.splice(i, 1);
+    t.take = t.takes.length ? Math.min(i, t.takes.length - 1) : -1;
+    save(); draw(); prefreeze(); note(t.takes.length ? `Take verwijderd; actief: ${t.takes[t.take].name}.` : `Laatste take van ${t.name} verwijderd.`);
   }
   function addTake(t, take) {
     take.id = uid(); take.created = Date.now(); t.takes.push(take);
@@ -365,7 +457,8 @@
     $('trPlay').textContent = mode === 'play' ? '■ Stop' : '▶ Speel'; $('trPlay').classList.toggle('on', mode === 'play');
     $('trRec').textContent = mode === 'rec' ? '■ Stop' : '● Opnemen'; $('trRec').classList.toggle('on', mode === 'rec');
     $('trPlay').disabled = !ready || mode === 'prep' || mode === 'rec'; $('trRec').disabled = !ready || mode === 'prep' || mode === 'play' || !cur();
-    for (const id of ['trMVol', 'trClick', 'trAdd', 'trExport', 'trNew', 'trBpm', 'trMeter', 'trCountIn', 'trQuant', 'trGrid', 'trBpmDn', 'trBpmUp']) $(id).disabled = !ready || busy;
+    for (const id of ['trMVol', 'trClick', 'trAdd', 'trExport', 'trNew', 'trBpm', 'trMeter', 'trCountIn', 'trQuant', 'trGrid', 'trBpmDn', 'trBpmUp', 'trCyc', 'trCycL', 'trCycR', 'trPun', 'trPunL', 'trPunR']) $(id).disabled = !ready || busy;
+    for (const [k, id] of [['cyc', 'trCyc'], ['pun', 'trPun']]) { $(id).classList.toggle('on', P[k].on); $(id).setAttribute('aria-pressed', String(P[k].on)); $(id + 'L').value = P[k].l; $(id + 'R').value = P[k].r; $(id + 'L').max = maxBars(); $(id + 'R').max = maxBars() + 1; }
     $('trAdd').disabled = $('trAdd').disabled || P.tracks.length >= MAX_TRACKS;
     $('trQuant').disabled = $('trQuant').disabled || !events(cur()).length;
     $('trClick').classList.toggle('on', P.click); $('trClick').setAttribute('aria-pressed', String(P.click));
@@ -377,7 +470,7 @@
   function draw() {
     const ul = $('trList'); ul.textContent = '';
     if (!P.tracks.length) { const li = document.createElement('li'); li.className = 'empty muted'; li.textContent = 'Nog geen tracks. Tik op + Track: de track krijgt de klank die de synth nu heeft.'; ul.appendChild(li); }
-    const span = Math.max(4 * barQ(), Math.ceil((lastQ() + 0.001) / barQ()) * barQ());
+    const span = Math.max(4 * barQ(), Math.ceil((lastQ() + 0.001) / barQ()) * barQ(), ...[locQ(P.cyc), locQ(P.pun)].map((x) => x ? x[1] : 0));
     P.tracks.forEach((t, i) => {
       const li = document.createElement('li'); li.className = 'trk' + (t.id === P.sel ? ' sel' : ''); li.style.setProperty('--c', t.color); li.dataset.id = t.id;
       const el = (tag, props, parent = li) => { const e = Object.assign(document.createElement(tag), props); parent.appendChild(e); return e; };
@@ -400,7 +493,10 @@
       rng('Pan', -1, 1, 0.05, t.pan, (v) => { t.pan = v; }, (v) => Math.abs(v) < 0.025 ? 'C' : (v < 0 ? 'L' : 'R') + Math.round(Math.abs(v) * 100));
       const tk = el('select', {}, mix); tk.setAttribute('aria-label', `Take ${t.name}`);
       if (!t.takes.length) tk.appendChild(new Option('geen take', '-1')); t.takes.forEach((x, k) => tk.appendChild(new Option(x.name, String(k))));
-      tk.value = String(t.take); tk.addEventListener('change', () => { t.take = +tk.value; save(); draw(); });
+      tk.value = String(t.take); tk.addEventListener('change', () => { t.take = +tk.value; save(); draw(); prefreeze(); });
+      const tkb = (txt, aria, fn) => { const b = el('button', { type: 'button', className: 'tkb', textContent: txt, disabled: !t.takes.length }, mix); b.setAttribute('aria-label', aria); b.addEventListener('click', fn); };
+      tkb('✎', `Take hernoemen (${t.name})`, () => { const x = t.takes[t.take]; if (!x) return; const v = prompt('Naam van de take', x.name); if (v && v.trim()) { x.name = v.trim().slice(0, 40); save(); draw(); } });
+      tkb('🗑', `Take verwijderen (${t.name})`, () => { const x = t.takes[t.take]; if (!x || !confirm(`${x.name} van ${t.name} verwijderen?`)) return; deleteTake(t, t.take); });
       const del = el('button', { type: 'button', className: 'del', textContent: 'Verwijder' }, mix);
       del.addEventListener('click', () => { if (!confirm(`${t.name} verwijderen?`)) return; P.tracks.splice(P.tracks.indexOf(t), 1); cache.delete(t.id); idbDel(t.id); if (P.sel === t.id) { P.sel = P.tracks.length ? P.tracks[0].id : null; if (P.sel) applySound(cur()); } save(); draw(); });
       ul.appendChild(li); void snd;
@@ -411,6 +507,7 @@
     const w = cv.clientWidth || 600, h = cv.clientHeight || 34, dpr = Math.min(2, devicePixelRatio || 1);
     cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); const g = cv.getContext('2d'); g.scale(dpr, dpr);
     g.fillStyle = '#0d0e0f'; g.fillRect(0, 0, w, h); g.strokeStyle = '#2b2e33';
+    for (const [L, col] of [[locQ(P.cyc), 'rgba(240,182,74,.16)'], [locQ(P.pun), 'rgba(224,52,47,.22)']]) if (L) { g.fillStyle = col; g.fillRect(L[0] / span * w, 0, (L[1] - L[0]) / span * w, h); }
     for (let b = 0; b <= span / barQ(); b++) { const x = Math.round(b * barQ() / span * w) + 0.5; g.beginPath(); g.moveTo(x, 0); g.lineTo(x, h); g.stroke(); }
     const ev = events(t); if (!ev.length) return;
     let lo = 127, hi = 0; for (const e of ev) if ((e.b[0] & 0xF0) === 0x90) { lo = Math.min(lo, e.b[1]); hi = Math.max(hi, e.b[1]); }
@@ -435,15 +532,20 @@
       commitSound(); const t = newTrack(P.tracks.length, snapshot()); P.tracks.push(t); P.sel = t.id; save(); draw();
       note(`${t.name} gemaakt met de klank ${t.sound.name || ''}. Kies een andere klank op Besturing of in de programmalijst; die hoort bij deze track.`);
     });
-    const setBpm = (v) => { P.bpm = Math.min(300, Math.max(30, Math.round(v) || 120)); save(); ui(); };
+    const setBpm = (v) => { P.bpm = Math.min(300, Math.max(30, Math.round(v) || 120)); clampLoc(P.cyc); clampLoc(P.pun); save(); ui(); };
     $('trBpm').addEventListener('change', () => setBpm(+$('trBpm').value));
     $('trBpmDn').addEventListener('click', () => setBpm(P.bpm - 1)); $('trBpmUp').addEventListener('click', () => setBpm(P.bpm + 1));
-    $('trMeter').addEventListener('change', () => { const [n, d] = $('trMeter').value.split('/').map(Number); P.num = n; P.den = d; save(); draw(); });
+    $('trMeter').addEventListener('change', () => { const [n, d] = $('trMeter').value.split('/').map(Number); P.num = n; P.den = d; clampLoc(P.cyc); clampLoc(P.pun); save(); draw(); });
     $('trCountIn').addEventListener('change', () => { P.countIn = +$('trCountIn').value; save(); });
     $('trClick').addEventListener('click', () => { P.click = !P.click; save(); ui(); });
     $('trGrid').addEventListener('change', () => { P.grid = $('trGrid').value; save(); });
     $('trQuant').addEventListener('click', () => { const t = cur(); if (t) quantize(t, P.grid); });
     $('trExport').addEventListener('click', exportWav);
+    for (const [k, id] of [['cyc', 'trCyc'], ['pun', 'trPun']]) {
+      $(id).addEventListener('click', () => { P[k].on = !P[k].on; clampLoc(P[k]); save(); draw();
+        if (P[k].on) note(k === 'cyc' ? `Cycle aan: maat ${P.cyc.l} tot ${P.cyc.r}. Afspelen herhaalt dit stuk; opnemen maakt per ronde een take.` : `Punch aan: opnemen vervangt alleen maat ${P.pun.l} tot ${P.pun.r}; de rest van de take blijft.`); });
+      for (const side of ['L', 'R']) $(id + side).addEventListener('change', () => { const L = P[k], v = +$(id + side).value; if (side === 'L') { L.l = v; if (L.r <= L.l) L.r = L.l + 1; } else { L.r = v; if (L.l >= L.r) L.l = L.r - 1; } clampLoc(L); save(); draw(); });
+    }
     $('trMVol').addEventListener('input', () => { P.master = +$('trMVol').value; $('trMOut').textContent = dbTxt(P.master); applyMix(); });
     $('trMVol').addEventListener('change', save);
     $('trClip').addEventListener('click', () => { $('trClip').hidden = true; });
@@ -455,6 +557,7 @@
   // ---------- opstart ----------
   (async () => {
     P = Object.assign(blankProject(), (await load()) || {});
+    const B = blankProject(); for (const k of ['cyc', 'pun']) P[k] = Object.assign(B[k], P[k] || {});
     wire(); draw(); note('Start de synth om tracks op te nemen.');
     const ready = () => {
       app = window.__kurgApp; app.onMidi(onMidi);
@@ -464,7 +567,7 @@
       note(P.tracks.length ? `Project geladen: ${P.tracks.length} track(s). De synth heeft de klank van de geselecteerde track.` : 'Tik op + Track om te beginnen.');
       prefreeze(); meters();
       const importTrack = (name, sound, ev) => { if (P.tracks.length >= MAX_TRACKS) return null; const t = newTrack(P.tracks.length, sound); t.name = name; P.tracks.push(t); addTake(t, { name: 'Import', ev }); draw(); prefreeze(); return t.id; };
-      window.__kurgTracks = { get project() { return P; }, get mode() { return mode; }, start, stop, select, quantize: (g) => quantize(cur(), g), exportWav, posQ, cache, events, stats, fresh, mixDown, pcm, get bus() { return bus; }, get budgetMB() { return RAM_MB(); }, importTrack, get run() { return run; } };
+      window.__kurgTracks = { get project() { return P; }, get mode() { return mode; }, start, stop, select, elQ, locQ: () => ({ cyc: locQ(P.cyc), pun: locQ(P.pun) }), deleteTake, quantize: (g) => quantize(cur(), g), exportWav, posQ, cache, events, stats, fresh, mixDown, pcm, get bus() { return bus; }, get budgetMB() { return RAM_MB(); }, importTrack, get run() { return run; } };
       ui();
     };
     if (window.__kurgApp) ready(); else addEventListener('kurg:ready', ready, { once: true });
