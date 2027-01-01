@@ -123,7 +123,7 @@ pre{background:#0d0e0f;border:1px solid #333;border-radius:8px;padding:10px;whit
   <select id="prog" disabled aria-label="Programma"></select>
   <div class="grp" aria-label="Octaaf"><button id="octDn" type="button" aria-label="Octaaf omlaag">−</button><span id="octv" aria-live="polite">Oct 4</span><button id="octUp" type="button" aria-label="Octaaf omhoog">+</button></div>
   <button id="panic" type="button" disabled>Stop alles</button>
-  <button id="rec" type="button" disabled aria-label="Demo-opname van 15 seconden">● REC</button>
+  <button id="rec" type="button" disabled aria-label="Opname">● REC</button>
   <div class="grp opt"><button id="play" type="button" disabled>▶︎</button><button id="bpmDn" type="button" aria-label="Tempo omlaag">−</button><span id="bpmv" class="muted">120 BPM</span><button id="bpmUp" type="button" aria-label="Tempo omhoog">+</button></div>
  </header>
  <section id="mid">
@@ -162,7 +162,9 @@ pre{background:#0d0e0f;border:1px solid #333;border-radius:8px;padding:10px;whit
    <div id="h2note" role="status"></div>
   </div>
   <div id="pRec" class="pane" role="tabpanel" hidden>
-   <p class="muted">● REC neemt 15 s op (nogmaals tikken = eerder stoppen). WAV 24-bit stereo; de laatste 8 blijven op dit apparaat. Deel via AirDrop of Bestanden en sleep in Logic Pro.</p>
+   <div class="row"><label>Maximale opnameduur <select id="recLen"><option value="15">15 s</option><option value="30">30 s</option><option value="60">60 s</option><option value="120">120 s</option></select></label>
+    <span id="recLenInfo" class="muted"></span></div>
+   <p class="muted">● REC neemt op tot de gekozen duur (nogmaals tikken = eerder stoppen). WAV 24-bit stereo; de laatste 8 (samen max. 400 MB) blijven op dit apparaat. Scherm uit, app wisselen of een telefoontje stopt de opname; wat al is opgenomen wordt bewaard. Deel via AirDrop of Bestanden en sleep in Logic Pro.</p>
    <div id="recNote" role="status" aria-live="polite"></div>
    <ul id="recList"></ul>
   </div>

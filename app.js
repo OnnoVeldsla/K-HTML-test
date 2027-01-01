@@ -304,42 +304,56 @@
   const p2 = (x) => String(x).padStart(2, '0');
   const stampOf = (d) => `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
   const safeName = (s) => (s || 'Init').replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'Prog';
-  // Demo-opname (15 s, PWA-R1): aftakking van eng.node naar een eigen opname-worklet. Engine en DSP blijven ongewijzigd.
-  // Opname = PCM-kopie van de engine-uitgang; export als WAV 24-bit stereo; bewaard in IndexedDB.
-  const REC_SECONDS = 15, REC_KEEP = 8;
+  // Opname PWA-R2 (verlengd, was R1 = 15 s): aftakking van eng.node naar een eigen opname-worklet. Engine en DSP blijven ongewijzigd.
+  // R2 streamt blokken van 4096 frames naar de hoofdthread en zet die direct om naar 24-bit PCM (6 B/frame). Geen vooraf
+  // gereserveerde buffer meer in de audiothread; buffers gaan terug naar de worklet (pool) zodat de audiothread niet alloceert.
+  // Piekgeheugen ≈ WAV-grootte (niet meer 8 B/frame Float32 + 6 B/frame WAV + kopie). Opslag als Blob in IndexedDB.
+  const REC_OPTIONS = [15, 30, 60, 120], REC_DEFAULT = 60, REC_KEEP = 8, REC_BUDGET = 400 * 1024 * 1024, REC_CHUNK = 4096;
+  if (!REC_OPTIONS.includes(settings.recSec)) settings.recSec = REC_DEFAULT;
+  const recSeconds = () => settings.recSec;
   const REC_WORKLET = `class KurgRec extends AudioWorkletProcessor {
-  constructor(o) { super(); const n = o.processorOptions.frames; this.n = n; this.L = new Float32Array(n); this.R = new Float32Array(n);
-    this.i = 0; this.on = false; this.done = false; this.peak = 0; this.clip = 0;
-    this.port.onmessage = (e) => { if (e.data === 'start' && !this.on && !this.done) { this.on = true; this.port.postMessage({ t: 'started', frame: currentFrame }); }
-      else if (e.data === 'stop') this.finish('stop'); }; }
-  finish(why) { if (this.done) return; this.done = true; this.on = false;
-    this.port.postMessage({ t: 'done', why, frames: this.i, peak: this.peak, clip: this.clip, L: this.L.buffer, R: this.R.buffer }, [this.L.buffer, this.R.buffer]); }
+  constructor(o) { super(); this.n = o.processorOptions.frames; this.C = o.processorOptions.chunk; this.pool = [];
+    for (let k = 0; k < 4; k++) this.pool.push([new Float32Array(this.C), new Float32Array(this.C)]);
+    this.cur = null; this.j = 0; this.i = 0; this.on = false; this.done = false;
+    this.port.onmessage = (e) => { const d = e.data;
+      if (d === 'start' && !this.on && !this.done) { this.on = true; this.port.postMessage({ t: 'started', frame: currentFrame }); }
+      else if (d === 'stop') this.finish('stop');
+      else if (d && d.t === 'buf' && d.L && d.L.length === this.C) this.pool.push([d.L, d.R]); }; }
+  flush() { if (!this.cur || !this.j) return; const [L, R] = this.cur;
+    this.port.postMessage({ t: 'chunk', n: this.j, L, R }, [L.buffer, R.buffer]); this.cur = null; this.j = 0; }
+  finish(why) { if (this.done) return; this.done = true; this.on = false; this.flush(); this.port.postMessage({ t: 'done', why, frames: this.i }); }
   process(inputs) {
     if (this.done) return false; if (!this.on) return true;
-    const inp = inputs[0] || [], a = inp[0], b = inp[1] || a, L = this.L, R = this.R;
-    const m = Math.min(a ? a.length : 128, this.n - this.i); let i = this.i, pk = this.peak, cl = this.clip;
-    for (let k = 0; k < m; k++, i++) { const l = a ? a[k] : 0, r = b ? b[k] : 0; L[i] = l; R[i] = r;
-      const al = l < 0 ? -l : l, ar = r < 0 ? -r : r; if (al > pk) pk = al; if (ar > pk) pk = ar; if (al >= 1) cl++; if (ar >= 1) cl++; }
-    this.i = i; this.peak = pk; this.clip = cl;
-    if (this.i >= this.n) this.finish('limit');
+    const inp = inputs[0] || [], a = inp[0], b = inp[1] || a; let k = 0; const m = Math.min(a ? a.length : 128, this.n - this.i);
+    while (k < m) {
+      if (!this.cur) { this.cur = this.pool.pop() || [new Float32Array(this.C), new Float32Array(this.C)]; this.j = 0; }
+      const [L, R] = this.cur, c = Math.min(m - k, this.C - this.j);
+      if (a) { L.set(a.subarray(k, k + c), this.j); R.set(b.subarray(k, k + c), this.j); } else { L.fill(0, this.j, this.j + c); R.fill(0, this.j, this.j + c); }
+      this.j += c; k += c; if (this.j === this.C) this.flush(); }
+    this.i += m; if (this.i >= this.n) this.finish('limit');
     return true; } }
 registerProcessor('kurg-rec', KurgRec);`;
   let recModule = null, rec = null, recSink = null, recTimer = null;
   const takes = [];   // { id, name, created, sr, frames, peak, clip, prog, dropped, file, url }
   const recNote = (t) => { $('recNote').textContent = t; };
-  function wav24(L, R, frames, sr) {
-    const bytes = frames * 6, buf = new ArrayBuffer(44 + bytes), v = new DataView(buf), u8 = new Uint8Array(buf);
+  const wavHeader = (frames, sr) => {
+    const bytes = frames * 6, buf = new ArrayBuffer(44), v = new DataView(buf), u8 = new Uint8Array(buf);
     const str = (o, s) => { for (let i = 0; i < s.length; i++) u8[o + i] = s.charCodeAt(i); };
     str(0, 'RIFF'); v.setUint32(4, 36 + bytes, true); str(8, 'WAVE'); str(12, 'fmt '); v.setUint32(16, 16, true);
     v.setUint16(20, 1, true); v.setUint16(22, 2, true); v.setUint32(24, sr, true); v.setUint32(28, sr * 6, true);
     v.setUint16(32, 6, true); v.setUint16(34, 24, true); str(36, 'data'); v.setUint32(40, bytes, true);
-    let o = 44;
-    for (let i = 0; i < frames; i++) for (const x of [L[i], R[i]]) {
-      let s = x !== x ? 0 : Math.round(Math.max(-1, Math.min(1, x)) * 8388607); if (s < 0) s += 0x1000000;
-      u8[o++] = s & 255; u8[o++] = (s >> 8) & 255; u8[o++] = (s >> 16) & 255;
-    }
     return buf;
+  };
+  // Float32 L/R → 24-bit little-endian interleaved; piek en clipping in dezelfde lus.
+  function pcm24(L, R, n, st) {
+    const u8 = new Uint8Array(n * 6); let o = 0, pk = st.peak, cl = st.clip;
+    for (let i = 0; i < n; i++) for (let c = 0; c < 2; c++) {
+      const x = c ? R[i] : L[i], ax = x < 0 ? -x : x; if (ax > pk) pk = ax; if (ax >= 1) cl++;
+      let s = x !== x ? 0 : Math.round((x > 1 ? 1 : x < -1 ? -1 : x) * 8388607); if (s < 0) s += 0x1000000;
+      u8[o++] = s & 255; u8[o++] = (s >> 8) & 255; u8[o++] = (s >> 16) & 255; }
+    st.peak = pk; st.clip = cl; return u8;
   }
+  const mb = (b) => (b / 1048576).toFixed(1).replace('.', ',') + ' MB';
   const db = () => new Promise((ok, no) => {
     if (!window.indexedDB) return no(new Error('IndexedDB niet beschikbaar'));
     const r = indexedDB.open('kurg-pwa', 1);
@@ -349,7 +363,8 @@ registerProcessor('kurg-rec', KurgRec);`;
   const tx = async (mode, fn) => { const d = await db(); return new Promise((ok, no) => {
     const t = d.transaction('takes', mode), st = t.objectStore('takes'); let res; const q = fn(st); if (q) q.onsuccess = () => { res = q.result; };
     t.oncomplete = () => { d.close(); ok(res); }; t.onerror = t.onabort = () => { d.close(); no(t.error || new Error('opslagfout')); }; }); };
-  const fileOf = (r) => new File([r.wav], r.name, { type: 'audio/wav', lastModified: r.created });
+  const fileOf = (r) => new File([r.wav], r.name, { type: 'audio/wav', lastModified: r.created });   // r.wav: Blob (R2) of ArrayBuffer (R1)
+  const sizeOf = (r) => 44 + (r.frames || 0) * 6;
   async function loadTakes() {
     try {
       const all = (await tx('readonly', (st) => st.getAll())) || [];
@@ -358,9 +373,19 @@ registerProcessor('kurg-rec', KurgRec);`;
     } catch (e) { log(false, 'opnames laden: ' + e.message); }
   }
   async function saveTake(r) {
-    const id = await tx('readwrite', (st) => st.add(r)); r.id = id;
-    const all = (await tx('readonly', (st) => st.getAllKeys())) || [];
-    for (const k of all.slice(0, Math.max(0, all.length - REC_KEEP))) await tx('readwrite', (st) => st.delete(k));
+    let id;
+    try { id = await tx('readwrite', (st) => st.add(r)); }
+    catch (e) {   // oudere WebKit weigert soms een Blob in IndexedDB → als ArrayBuffer bewaren
+      if (!(r.wav instanceof Blob)) throw e; const copy = Object.assign({}, r, { wav: await r.wav.arrayBuffer() });
+      id = await tx('readwrite', (st) => st.add(copy)); }
+    r.id = id;
+    // Opschonen: hoogstens REC_KEEP opnames en samen hoogstens REC_BUDGET; de nieuwste blijft altijd staan.
+    const meta = ((await tx('readonly', (st) => st.getAll())) || []).map((x) => ({ id: x.id, created: x.created, size: sizeOf(x) }))
+      .sort((a, b) => b.created - a.created);
+    let sum = 0; const drop = [];
+    meta.forEach((x, k) => { sum += x.size; if (k > 0 && (k >= REC_KEEP || sum > REC_BUDGET)) drop.push(x.id); });
+    for (const k of drop) await tx('readwrite', (st) => st.delete(k));
+    for (const k of drop) { const t = takes.find((x) => x.id === k); if (t) { takes.splice(takes.indexOf(t), 1); if (t.url) URL.revokeObjectURL(t.url); } }
     try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch {}
     return id;
   }
@@ -380,8 +405,9 @@ registerProcessor('kurg-rec', KurgRec);`;
       const li = document.createElement('li');
       const tt = document.createElement('div'); tt.className = 't'; tt.textContent = t.name;
       const m = document.createElement('div'); m.className = 'm';
-      m.textContent = `${(t.frames / t.sr).toFixed(1).replace('.', ',')} s · ${t.sr} Hz · 24-bit stereo · piek ${fmtDb(t.peak)}` +
+      m.textContent = `${(t.frames / t.sr).toFixed(1).replace('.', ',')} s · ${mb(sizeOf(t))} · ${t.sr} Hz · 24-bit stereo · piek ${fmtDb(t.peak)}` +
         (t.clip ? ` · ${t.clip} samples op 0 dBFS (clipping)` : '') + (t.dropped ? ` · ${t.dropped} keer audio-uitval` : '') +
+        (t.reason === 'interrupt' ? ' · afgebroken door onderbreking' : '') +
         ` · ${t.prog || ''} · ${new Date(t.created).toLocaleString('nl-NL')}` + (t.id == null ? ' · niet bewaard op apparaat' : '');
       if (!t.url) t.url = URL.createObjectURL(t.file);
       const au = document.createElement('audio'); au.controls = true; au.preload = 'none'; au.src = t.url;
@@ -397,47 +423,67 @@ registerProcessor('kurg-rec', KurgRec);`;
     }
   }
   const recBtn = (state, text) => { const b = $('rec'); b.classList.toggle('on', state === 'on'); b.classList.toggle('arm', state === 'wait'); b.textContent = text; };
+  const recLabel = () => { $('rec').setAttribute('aria-label', `Opname van maximaal ${recSeconds()} seconden`);
+    const sr = ctx ? ctx.sampleRate : 48000; $('recLenInfo').textContent = `≈ ${mb(44 + recSeconds() * sr * 6)} per volle opname`; };
+  $('recLen').value = String(recSeconds()); recLabel();
+  $('recLen').addEventListener('change', () => { if (rec) return; settings.recSec = +$('recLen').value; saveSettings(); recLabel(); });
   async function startRec() {
     if (!eng || rec) return;
     if (ctx.state !== 'running') { recNote('Audio staat op pauze; tik eerst om te hervatten.'); return; }
     try {
-      if (!recModule) { const url = URL.createObjectURL(new Blob([REC_WORKLET], { type: 'text/javascript' })); recModule = ctx.audioWorklet.addModule(url).finally(() => URL.revokeObjectURL(url)); }
-      await recModule;
+      if (!recModule) { const url = URL.createObjectURL(new Blob([REC_WORKLET], { type: 'text/javascript' }));
+        recModule = ctx.audioWorklet.addModule(url).finally(() => URL.revokeObjectURL(url)); }
+      try { await recModule; } catch (e) { recModule = null; throw e; }   // R2: na een mislukte laadpoging opnieuw proberen
       if (!recSink) { recSink = ctx.createGain(); recSink.gain.value = 0; recSink.connect(ctx.destination); }
-      const sr = ctx.sampleRate, frames = Math.round(REC_SECONDS * sr);
+      const secs = recSeconds(), sr = ctx.sampleRate, frames = Math.round(secs * sr), need = 44 + frames * 6;
+      let warn = '';
+      try { if (navigator.storage && navigator.storage.estimate) { const q = await navigator.storage.estimate();
+        if (q.quota && q.quota - (q.usage || 0) < need * 1.5) warn = ' Weinig opslagruimte: deel de opname direct na afloop.'; } } catch {}
       const node = new AudioWorkletNode(ctx, 'kurg-rec', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
-        channelCount: 2, channelCountMode: 'explicit', channelInterpretation: 'discrete', processorOptions: { frames } });
-      rec = { node, sr, frames, t0: null, prog: eng.control.name().trimEnd(), dropped0: last ? last.dropped : 0, created: Date.now() };
+        channelCount: 2, channelCountMode: 'explicit', channelInterpretation: 'discrete', processorOptions: { frames, chunk: REC_CHUNK } });
+      rec = { node, sr, secs, frames, got: 0, parts: [], st: { peak: 0, clip: 0 }, t0: null, done: false, guard: null,
+        prog: eng.control.name().trimEnd(), dropped0: last ? last.dropped : 0, created: Date.now() };
+      const r = rec;
       eng.node.connect(node); node.connect(recSink);
-      node.port.onmessage = (e) => { const m = e.data;
-        if (m.t === 'started') { rec.t0 = m.frame / sr; recTimer = setInterval(tickRec, 100); tickRec(); }
-        else if (m.t === 'done') finishRec(m); };
+      node.port.onmessage = (e) => { const m = e.data; if (r.done) return;
+        if (m.t === 'chunk') { r.parts.push(pcm24(m.L, m.R, m.n, r.st)); r.got += m.n;
+          if (m.L.length === REC_CHUNK) node.port.postMessage({ t: 'buf', L: m.L, R: m.R }, [m.L.buffer, m.R.buffer]); }
+        else if (m.t === 'started') { r.t0 = m.frame / sr; recTimer = setInterval(tickRec, 100); tickRec(); }
+        else if (m.t === 'done') finishRec(r, r.why || m.why); };
       recBtn('wait', '● …'); node.port.postMessage('start');
-      recNote(`Opname loopt (max. ${REC_SECONDS} s). Tik op ■ om eerder te stoppen.`);
+      recNote(`Opname loopt (max. ${secs} s). Tik op ■ om eerder te stoppen.` + warn);
     } catch (e) { rec = null; recBtn('', '● REC'); recNote('Opname kon niet starten: ' + e.message); log(false, 'opname: ' + e.message); }
   }
-  function tickRec() { if (!rec || rec.t0 == null) return; const left = Math.max(0, REC_SECONDS - (ctx.currentTime - rec.t0));
+  function tickRec() { if (!rec || rec.t0 == null) return; const left = Math.max(0, rec.secs - (ctx.currentTime - rec.t0));
     recBtn('on', `■ ${left.toFixed(1).replace('.', ',')}`); }
-  function stopRec() { if (rec) rec.node.port.postMessage('stop'); }
-  async function finishRec(m) {
-    const r = rec; rec = null; clearInterval(recTimer); recTimer = null;
-    try { eng.node.disconnect(r.node); } catch {} try { r.node.disconnect(); } catch {}
+  // Stop: de worklet levert het laatste blok en 'done'. Draait de audio niet meer (onderbreking, scherm uit), dan
+  // reageert de worklet mogelijk niet; na 400 ms wordt afgerond met wat al binnen is.
+  function stopRec(why = 'stop') {
+    const r = rec; if (!r || r.done || r.guard) return;
+    r.why = why; try { r.node.port.postMessage('stop'); } catch {}
+    r.guard = setTimeout(() => finishRec(r, why), ctx && ctx.state === 'running' ? 1500 : 400);
+  }
+  async function finishRec(r, why) {
+    if (r.done) return; r.done = true; clearTimeout(r.guard); if (rec === r) rec = null; clearInterval(recTimer); recTimer = null;
+    try { eng.node.disconnect(r.node); } catch {} try { r.node.disconnect(); } catch {} r.node.port.onmessage = null;
     recBtn('', '● REC');
-    if (!m.frames) { recNote('Opname gestopt voordat er audio was.'); return; }
+    if (!r.got) { recNote('Opname gestopt voordat er audio was.'); return; }
     const name = `KURG_R3v3_${safeName(r.prog)}_${stampOf(new Date(r.created))}.wav`;
-    const wav = wav24(new Float32Array(m.L), new Float32Array(m.R), m.frames, r.sr);
-    const rowData = { name, created: r.created, sr: r.sr, frames: m.frames, peak: m.peak, clip: m.clip, prog: r.prog,
-      dropped: Math.max(0, (last ? last.dropped : 0) - r.dropped0), reason: m.why, wav };
+    const wav = new Blob([wavHeader(r.got, r.sr), ...r.parts], { type: 'audio/wav' }); r.parts = null;
+    const rowData = { name, created: r.created, sr: r.sr, frames: r.got, peak: r.st.peak, clip: r.st.clip, prog: r.prog,
+      dropped: Math.max(0, (last ? last.dropped : 0) - r.dropped0), reason: why, wav };
     const t = Object.assign({}, rowData, { wav: undefined, file: fileOf(rowData), id: null });
+    takes.unshift(t);
     try { t.id = await saveTake(rowData); } catch (e) { log(false, 'opname bewaren: ' + e.message); }
-    takes.unshift(t); renderTakes();
-    const secs = (m.frames / r.sr).toFixed(2).replace('.', ',');
-    recNote(`${m.why === 'limit' ? 'Klaar' : 'Gestopt'}: ${secs} s opgenomen${t.id == null ? ' (niet bewaard op dit apparaat; deel of download hem nu)' : ''}. Ga naar Opnames om te delen.`
-      + (m.clip ? ' Let op: clipping.' : ''));
-    log(true, `opname ${name}: ${m.frames} frames @ ${r.sr} Hz, piek ${fmtDb(m.peak)}, clip ${m.clip}, uitval ${t.dropped}`);
+    renderTakes();
+    const secs = (r.got / r.sr).toFixed(2).replace('.', ',');
+    recNote(`${why === 'limit' ? 'Klaar' : why === 'interrupt' ? 'Onderbroken' : 'Gestopt'}: ${secs} s opgenomen (${mb(sizeOf(t))})` +
+      `${t.id == null ? ' (niet bewaard op dit apparaat; deel of download hem nu)' : ''}. Ga naar Opnames om te delen.` + (r.st.clip ? ' Let op: clipping.' : ''));
+    log(true, `opname ${name}: ${r.got} frames @ ${r.sr} Hz, piek ${fmtDb(r.st.peak)}, clip ${r.st.clip}, uitval ${t.dropped}`);
   }
   $('rec').addEventListener('click', () => { if (rec) stopRec(); else startRec(); });
-  window.__kurgRec = { start: startRec, stop: stopRec, takes, seconds: REC_SECONDS };
+  window.__kurgRec = { start: startRec, stop: stopRec, takes, get seconds() { return recSeconds(); },
+    setSeconds: (s) => { if (!rec && REC_OPTIONS.includes(s)) { settings.recSec = s; $('recLen').value = String(s); saveSettings(); recLabel(); } } };
   loadTakes();
 
   // Logic-preset (PWA-P2, bijgewerkt voor KURG R3 v3.6 = component 0.4.0, AU aumu/Kr33/ObSy). Inhoud = JUCE-pluginstate zoals
@@ -510,7 +556,7 @@ registerProcessor('kurg-rec', KurgRec);`;
   function watchContext() {
     ctx.addEventListener('statechange', () => {
       log(null, `audiocontext: ${ctx.state}`);
-      if (ctx.state !== 'running') { panic(); stopRec(); if (!document.hidden) showOverlay('Tik om te hervatten', 'De audio is onderbroken (bijvoorbeeld door een telefoontje of melding).'); }
+      if (ctx.state !== 'running') { panic(); stopRec('interrupt'); if (!document.hidden) showOverlay('Tik om te hervatten', 'De audio is onderbroken (bijvoorbeeld door een telefoontje of melding).'); }
     });
   }
   $('start').addEventListener('click', () => {
@@ -554,11 +600,11 @@ registerProcessor('kurg-rec', KurgRec);`;
   });
 
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) { panic(); stopRec(); return; }
+    if (document.hidden) { panic(); stopRec('interrupt'); return; }
     if (eng && ctx.state !== 'running') showOverlay('Tik om te hervatten', 'Tik om de audio te hervatten.');
     else if (eng) wake();
   });
-  addEventListener('pagehide', () => { panic(); stopRec(); }); addEventListener('blur', () => { if (pointers.size) panic(); });
+  addEventListener('pagehide', () => { panic(); stopRec('interrupt'); }); addEventListener('blur', () => { if (pointers.size) panic(); });
 
   $('prog').addEventListener('change', () => { panic(); eng.loadFactory(+$('prog').value); panel(true); });
   $('panic').addEventListener('click', panic);
