@@ -89,6 +89,32 @@ pre{background:#0d0e0f;border:1px solid #333;border-radius:8px;padding:10px;whit
 }
 @media (max-width:420px){#top .opt{display:none}}
 @media (max-width:960px) and (orientation:landscape){#top .brand small{display:none}}
+/* PWA-C4: compacte landscape-indeling (iPhone SE 1/2/3 en andere lage schermen) */
+#swline{display:block}
+@media (orientation:landscape) and (max-height:500px){
+#app{gap:4px;padding-top:calc(var(--sat) + 4px);padding-bottom:calc(var(--sab) + 4px)}
+#top{flex-wrap:nowrap;gap:4px;overflow-x:auto}#top .brand{display:none}
+#top button,#top select{min-height:36px;min-width:36px;font-size:14px;padding:0 8px}#top select{max-width:9.5em}
+#top .opt{display:flex!important}#octv,#bpmv{font-size:12px;min-width:auto}
+#panic{font-size:0!important}#panic:after{content:'■';font-size:14px}
+#mid{grid-template-rows:auto minmax(0,1fr)}
+#tabs{padding:3px 4px;gap:4px;align-items:center;flex-wrap:nowrap}
+#tabs .tab{min-height:32px;font-size:0;padding:0 10px}#tabs .tab:after{content:attr(data-short);font-size:13px}
+#tabs .pg{display:flex;gap:4px;margin-left:auto}#tabs .pg select{min-height:32px;font-size:13px}#tabs .pg label{font-size:0}
+.pane{padding:6px}
+#pCtl .row{margin:0 0 6px;flex-wrap:nowrap;overflow-x:auto}
+#pCtl select{min-height:34px;font-size:14px}
+#swline{display:flex;gap:4px;overflow-x:auto;margin:0 0 6px}
+#swline .swrow{display:inline-flex!important;margin:0!important;flex-wrap:nowrap}
+.swb,.stepb{min-height:32px;min-width:34px;font-size:11px;padding:0 6px}
+.steplab{display:none}#h2steps.noarp{display:none!important}
+.h2grid{grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
+.h2knob{padding:6px;gap:3px;grid-template-columns:1fr auto}.h2knob span{font-size:11px}.h2knob output{font-size:13px;text-align:right}
+.h2knob .fader,.h2knob .selrow{grid-column:1/-1;height:34px}.h2knob .selrow button{min-height:34px}
+.h2knob small,#pCtl .muted{display:none}
+#bottom{height:clamp(96px,32dvh,150px)}
+#wheelbox{width:40px}#wheel{width:36px}
+}
 </style></head>
 <body>
 <div id="app">
@@ -102,19 +128,21 @@ pre{background:#0d0e0f;border:1px solid #333;border-radius:8px;padding:10px;whit
  </header>
  <section id="mid">
   <div id="tabs" role="tablist">
-   <button class="tab" role="tab" type="button" data-pane="pCtl" aria-selected="true">Besturing</button>
-   <button class="tab" role="tab" type="button" data-pane="pMem" aria-selected="false">Programma's</button>
-   <button class="tab" role="tab" type="button" data-pane="pRec" aria-selected="false">Opnames</button>
-   <button class="tab" role="tab" type="button" data-pane="pInfo" aria-selected="false">Info</button>
+   <button class="tab" role="tab" type="button" data-pane="pCtl" aria-selected="true" data-short="Panel">Besturing</button>
+   <button class="tab" role="tab" type="button" data-pane="pMem" aria-selected="false" data-short="Prog">Programma's</button>
+   <button class="tab" role="tab" type="button" data-pane="pRec" aria-selected="false" data-short="Rec">Opnames</button>
+   <button class="tab" role="tab" type="button" data-pane="pInfo" aria-selected="false" data-short="Info">Info</button>
    <span id="rotate">Draai je telefoon voor de beste weergave.</span>
   </div>
   <div id="pCtl" class="pane" role="tabpanel">
    <fieldset id="h2panel" disabled style="border:0;margin:0;padding:0;min-width:0">
-    <div class="row"><label>Pagina <select id="h2page"></select></label>
+    <div class="row" id="pgrow"><label>Pagina <select id="h2page"></select></label>
      <label>Timbre <select id="h2t"><option value="0">1</option><option value="1">2</option></select></label>
     </div>
-    <div id="h2sw" class="row swrow" role="group" aria-label="Schakelaars"></div>
-    <div id="h2steps" class="row swrow" role="group" aria-label="Arpeggiator-stappen"></div>
+    <div id="swline">
+     <div id="h2sw" class="row swrow" role="group" aria-label="Schakelaars"></div>
+     <div id="h2steps" class="row swrow" role="group" aria-label="Arpeggiator-stappen"></div>
+    </div>
     <div id="h2knobs" class="h2grid"></div>
     <div class="muted" style="margin-top:8px">Sleep horizontaal over een regelaar. Dubbeltik zet de standaardwaarde terug.</div>
    </fieldset>

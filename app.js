@@ -119,7 +119,7 @@
     for (const o of document.querySelectorAll('.tab')) { o.setAttribute('aria-selected', String(o === t)); $(o.dataset.pane).hidden = o !== t; }
   });
 
-  // Besturingspaneel PWA-C3. Zelfde engine-API als de H2/R6-baseline (control.resolve/spec/format/original, setParam, fxType),
+  // Besturingspaneel PWA-C3 (layout C4). Zelfde engine-API als de H2/R6-baseline (control.resolve/spec/format/original, setParam, fxType),
   // met wat in de PWA ontbrak: schakelaars (ARP, LATCH, VOCODER, MOD SEQ, F.MOTION), 8 arp-stappen, context per kaart
   // (stap 1-16, FX-parameter 2-20, vocoderkanaal 1-16), de pagina 'Overige' voor programmaparameters zonder paneelpagina,
   // en live terugkoppeling van engine-waarden (program change, FX-type-sync, MIDI).
@@ -237,6 +237,7 @@
     for (let p = 1; p <= 46; p++) { const name = eng.control.page(p); if (name) h2('page').add(new Option(`${p} · ${name}`, p)); }
     h2('page').add(new Option('Overige (geen paneelpagina)', PAGE_EXTRA));
     if (settings.page && [...h2('page').options].some((o) => +o.value === settings.page)) h2('page').value = settings.page;
+    if (window.__kurgLayout) window.__kurgLayout.arp();  // PWA-C4
     buildSwitches();
     h2('panel').disabled = false; panelSlot = -1; panel(true);
   }
@@ -585,5 +586,18 @@ registerProcessor('kurg-rec', KurgRec);`;
       navigator.serviceWorker.addEventListener('controllerchange', () => { if (!reloading && !$('toast').hidden) { reloading = true; location.reload(); } });
       log(true, 'service worker geregistreerd (offline-modus)');
     }, (e) => log(false, 'service worker: ' + e.message));
+  }
+  // PWA-C4: compacte landscape-indeling. Alleen DOM-plaatsing; parameterkoppelingen blijven ongewijzigd.
+  {
+    const mq = matchMedia('(orientation: landscape) and (max-height: 500px)');
+    const row = $('pgrow'), home = row.parentNode, tabs = $('tabs'), rot = $('rotate');
+    const place = () => {
+      if (mq.matches) { row.classList.add('pg'); row.classList.remove('row'); tabs.insertBefore(row, rot); }
+      else { row.classList.remove('pg'); row.classList.add('row'); home.insertBefore(row, home.firstChild); }
+    };
+    const arp = () => $('h2steps').classList.toggle('noarp', !['32', '33'].includes($('h2page').value));
+    (mq.addEventListener ? mq.addEventListener('change', place) : mq.addListener(place));
+    $('h2page').addEventListener('change', arp); place(); arp();
+    window.__kurgLayout = { compact: () => mq.matches, arp };
   }
 })();
