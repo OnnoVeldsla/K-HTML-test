@@ -574,22 +574,37 @@ registerProcessor('kurg-rec', KurgRec);`;
       if (ctx.state !== 'running') { panic(); stopRec('interrupt'); if (!document.hidden) showOverlay('Tik om te hervatten', 'De audio is onderbroken (bijvoorbeeld door een telefoontje of melding).'); }
     });
   }
+  // PWA-S1: robuuste opstart. Elke stap heeft een tijdslimiet en een zichtbare melding, zodat de knop nooit
+  // stil op "Starten…" blijft hangen (bv. als iOS de audio niet vrijgeeft of de worklet nooit 'ready' meldt).
+  const START_MS = () => +window.__kurgStartTimeout || 20000;
+  const limit = (p, ms, what) => new Promise((ok, no) => {
+    const t = setTimeout(() => no(new Error(`${what} reageert niet binnen ${Math.round(ms / 1000)} s`)), ms);
+    p.then((v) => { clearTimeout(t); ok(v); }, (e) => { clearTimeout(t); no(e); });
+  });
+  const stage = (txt) => { $('start').textContent = txt; log(null, 'start: ' + txt); };
+  let starting = false;
   $('start').addEventListener('click', () => {
+    if (starting) return;
     if (eng) {
       const p = ctx.resume(); $('start').disabled = true;
-      p.then(() => { if (ctx.state === 'running') { overlay.hidden = true; wake(); } else { ovErr.textContent = `Audio blijft '${ctx.state}'. Tik nogmaals.`; $('start').disabled = false; } },
-             (e) => { ovErr.textContent = 'Hervatten mislukt: ' + e.message; $('start').disabled = false; });
+      limit(p, 5000, 'Audio hervatten').then(() => { if (ctx.state === 'running') { overlay.hidden = true; wake(); } else { ovErr.textContent = `Audio blijft '${ctx.state}'. Tik nogmaals.`; $('start').disabled = false; } },
+             (e) => { ovErr.textContent = 'Hervatten mislukt: ' + e.message + '. Tik nogmaals.'; $('start').disabled = false; });
       return;
     }
-    $('start').disabled = true; $('start').textContent = 'Starten…';
-    try { if (!ctx || ctx.state === 'closed') { ctx = makeContext(); watchContext(); } } catch (e) { ovErr.textContent = 'Audio niet beschikbaar: ' + e.message; $('start').disabled = false; return; }
-    const unlocked = ctx.resume();
+    starting = true; $('start').disabled = true; ovErr.textContent = ''; stage('Audio ontgrendelen…');
+    try { if (!ctx || ctx.state === 'closed') { ctx = makeContext(); watchContext(); } }
+    catch (e) { ovErr.textContent = 'Audio niet beschikbaar: ' + e.message; $('start').textContent = 'Tik om te starten'; $('start').disabled = false; starting = false; return; }
+    const unlocked = ctx.resume();                                     // synchroon in de tik (iOS-unlock)
     settings.sr = +$('sr').value; saveSettings();
     const t0 = performance.now();
     (async () => {
+      let pending = null;
       try {
-        await unlocked;
-        eng = await kurgStartEngine({ ctx, onStatus, onError: (m) => log(false, 'worklet: ' + m) });
+        await limit(unlocked, 5000, 'Audio-ontgrendeling');
+        stage('Synth laden…');
+        let fail; const failed = new Promise((_, no) => { fail = no; });
+        pending = kurgStartEngine({ ctx, onStatus, onError: (m) => { log(false, 'worklet: ' + m); fail(new Error('worklet: ' + m)); } });
+        eng = await limit(Promise.race([pending, failed]), START_MS(), 'De synth-engine');
         window.__kurg = eng;
         if (ctx.state !== 'running') throw new Error(`audio blijft '${ctx.state}'`);
         log(true, `WASM gecompileerd, worklet geladen, ${ctx.sampleRate} Hz, opstart ${(performance.now() - t0).toFixed(0)} ms`);
@@ -604,13 +619,15 @@ registerProcessor('kurg-rec', KurgRec);`;
             log(true, `Web MIDI: ${hook()} ingang(en)`); acc.onstatechange = hook;
           }, (e) => log(false, 'Web MIDI geweigerd: ' + e.message));
         } else log(null, 'Web MIDI niet beschikbaar (verwacht op iPhone); gebruik het schermtoetsenbord');
-        overlay.hidden = true; wake();
+        $('start').textContent = 'Tik om te hervatten'; overlay.hidden = true; wake();
       } catch (e) {
         log(false, 'start mislukt: ' + e.message);
         if (eng && ctx.state !== 'running') { showOverlay('Tik om te hervatten', ''); ovErr.textContent = 'Audio staat nog op pauze. Tik opnieuw.'; return; }
-        eng = null; try { ctx.close(); } catch {} ctx = null;
-        $('start').textContent = 'Tik om te starten'; $('start').disabled = false; ovErr.textContent = 'Starten mislukt: ' + e.message;
-      }
+        if (pending) pending.then((x) => { try { x.node.disconnect(); } catch {} }, () => {});   // late engine opruimen
+        eng = null; window.__kurg = null; try { ctx.close(); } catch {} ctx = null;
+        $('start').textContent = 'Tik om te starten'; $('start').disabled = false;
+        ovErr.textContent = `Starten mislukt: ${e.message}. Tik om opnieuw te proberen.\n` + rep.slice(-4).join('\n');
+      } finally { starting = false; }
     })();
   });
 

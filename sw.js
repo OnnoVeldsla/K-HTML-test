@@ -1,5 +1,5 @@
 // KURG R3 v3 – service worker. Precache van de volledige app-shell; cache-first, volledig offline.
-const VERSION = 'web-0.1.0-h2.1-a41e03fca6';
+const VERSION = 'web-0.1.0-h2.1-2cf91de250';
 const CACHE = 'kurg-pwa-' + VERSION;
 const PRECACHE = ["./", "./index.html", "./app.js", "./manifest.webmanifest", "./icons/apple-touch-icon-180.png", "./icons/icon-192.png", "./icons/icon-512-maskable.png", "./icons/icon-512.png"];
 self.addEventListener('install', (e) => {
@@ -14,7 +14,9 @@ self.addEventListener('fetch', (e) => {
   const req = e.request;
   if (req.method !== 'GET' || new URL(req.url).origin !== self.location.origin) return;
   if (req.mode === 'navigate') {
-    e.respondWith(caches.match('./index.html', { cacheName: CACHE }).then((r) => r || fetch(req)));
+    // PWA-S1: eerst de gevraagde pagina (bv. m0.html), offline pas terugvallen op de app.
+    e.respondWith(caches.match(req, { cacheName: CACHE, ignoreSearch: true })
+      .then((r) => r || fetch(req).catch(() => caches.match('./index.html', { cacheName: CACHE }))));
     return;
   }
   e.respondWith(caches.match(req, { cacheName: CACHE, ignoreSearch: true }).then((r) => r || fetch(req)));
