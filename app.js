@@ -1,4 +1,4 @@
-// KURG R3 v3 Web – iPhone/PWA UI-laag. Alleen UI, audio-opstart, opslag en publicatie.
+// KURG R3 v3 Web – iPhone/PWA UI-laag. Alleen UI, audio-opstart, opslag, demo-opname (PWA-R1) en publicatie.
 // DSP, parameter-ID's en presets blijven in de ongewijzigde WASM/C++-baseline; deze laag marshalt alleen.
 /* global KURG_VERSION, KURG_WASM_SHA256, kurgStartEngine */
 (() => {
@@ -225,6 +225,142 @@
     } catch (e) { say('Terugzetten mislukt: ' + e.message); }
   });
 
+  // Demo-opname (15 s): aftakking van eng.node naar een eigen opname-worklet. Engine en DSP blijven ongewijzigd.
+  // Opname = exacte PCM-kopie van de engine-uitgang; export als WAV 24-bit stereo; bewaard in IndexedDB.
+  const REC_SECONDS = 15, REC_KEEP = 8;
+  const REC_WORKLET = `class KurgRec extends AudioWorkletProcessor {
+  constructor(o) { super(); const n = o.processorOptions.frames; this.n = n; this.L = new Float32Array(n); this.R = new Float32Array(n);
+    this.i = 0; this.on = false; this.done = false; this.peak = 0; this.clip = 0;
+    this.port.onmessage = (e) => { if (e.data === 'start' && !this.on && !this.done) { this.on = true; this.port.postMessage({ t: 'started', frame: currentFrame }); }
+      else if (e.data === 'stop') this.finish('stop'); }; }
+  finish(why) { if (this.done) return; this.done = true; this.on = false;
+    this.port.postMessage({ t: 'done', why, frames: this.i, peak: this.peak, clip: this.clip, L: this.L.buffer, R: this.R.buffer }, [this.L.buffer, this.R.buffer]); }
+  process(inputs) {
+    if (this.done) return false; if (!this.on) return true;
+    const inp = inputs[0] || [], a = inp[0], b = inp[1] || a, L = this.L, R = this.R;
+    const m = Math.min(a ? a.length : 128, this.n - this.i); let i = this.i, pk = this.peak, cl = this.clip;
+    for (let k = 0; k < m; k++, i++) { const l = a ? a[k] : 0, r = b ? b[k] : 0; L[i] = l; R[i] = r;
+      const al = l < 0 ? -l : l, ar = r < 0 ? -r : r; if (al > pk) pk = al; if (ar > pk) pk = ar; if (al >= 1) cl++; if (ar >= 1) cl++; }
+    this.i = i; this.peak = pk; this.clip = cl;
+    if (this.i >= this.n) this.finish('limit');
+    return true; } }
+registerProcessor('kurg-rec', KurgRec);`;
+  let recModule = null, rec = null, recSink = null, recTimer = null;
+  const takes = [];   // { id, name, created, sr, frames, peak, clip, prog, dropped, file, url }
+  const recNote = (t) => { $('recNote').textContent = t; };
+  function wav24(L, R, frames, sr) {
+    const bytes = frames * 6, buf = new ArrayBuffer(44 + bytes), v = new DataView(buf), u8 = new Uint8Array(buf);
+    const str = (o, s) => { for (let i = 0; i < s.length; i++) u8[o + i] = s.charCodeAt(i); };
+    str(0, 'RIFF'); v.setUint32(4, 36 + bytes, true); str(8, 'WAVE'); str(12, 'fmt '); v.setUint32(16, 16, true);
+    v.setUint16(20, 1, true); v.setUint16(22, 2, true); v.setUint32(24, sr, true); v.setUint32(28, sr * 6, true);
+    v.setUint16(32, 6, true); v.setUint16(34, 24, true); str(36, 'data'); v.setUint32(40, bytes, true);
+    let o = 44;
+    for (let i = 0; i < frames; i++) for (const x of [L[i], R[i]]) {
+      let s = x !== x ? 0 : Math.round(Math.max(-1, Math.min(1, x)) * 8388607); if (s < 0) s += 0x1000000;
+      u8[o++] = s & 255; u8[o++] = (s >> 8) & 255; u8[o++] = (s >> 16) & 255;
+    }
+    return buf;
+  }
+  const db = () => new Promise((ok, no) => {
+    if (!window.indexedDB) return no(new Error('IndexedDB niet beschikbaar'));
+    const r = indexedDB.open('kurg-pwa', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('takes', { keyPath: 'id', autoIncrement: true });
+    r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
+  });
+  const tx = async (mode, fn) => { const d = await db(); return new Promise((ok, no) => {
+    const t = d.transaction('takes', mode), st = t.objectStore('takes'); let res; const q = fn(st); if (q) q.onsuccess = () => { res = q.result; };
+    t.oncomplete = () => { d.close(); ok(res); }; t.onerror = t.onabort = () => { d.close(); no(t.error || new Error('opslagfout')); }; }); };
+  const fileOf = (r) => new File([r.wav], r.name, { type: 'audio/wav', lastModified: r.created });
+  async function loadTakes() {
+    try {
+      const all = (await tx('readonly', (st) => st.getAll())) || [];
+      for (const r of all.sort((a, b) => b.created - a.created)) takes.push(Object.assign({}, r, { wav: undefined, file: fileOf(r) }));
+      renderTakes(); if (all.length) log(true, `${all.length} opname(s) geladen uit IndexedDB`);
+    } catch (e) { log(false, 'opnames laden: ' + e.message); }
+  }
+  async function saveTake(r) {
+    const id = await tx('readwrite', (st) => st.add(r)); r.id = id;
+    const all = (await tx('readonly', (st) => st.getAllKeys())) || [];
+    for (const k of all.slice(0, Math.max(0, all.length - REC_KEEP))) await tx('readwrite', (st) => st.delete(k));
+    try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch {}
+    return id;
+  }
+  const fmtDb = (p) => p > 0 ? `${(20 * Math.log10(p)).toFixed(1).replace('.', ',')} dBFS` : '−∞ dBFS';
+  function renderTakes() {
+    const ul = $('recList'); ul.textContent = '';
+    if (!takes.length) { const li = document.createElement('li'); li.className = 'm'; li.textContent = 'Nog geen opnames.'; ul.append(li); return; }
+    while (takes.length > REC_KEEP) { const t = takes.pop(); if (t.url) URL.revokeObjectURL(t.url); }
+    for (const t of takes) {
+      const li = document.createElement('li');
+      const tt = document.createElement('div'); tt.className = 't'; tt.textContent = t.name;
+      const m = document.createElement('div'); m.className = 'm';
+      m.textContent = `${(t.frames / t.sr).toFixed(1).replace('.', ',')} s · ${t.sr} Hz · 24-bit stereo · piek ${fmtDb(t.peak)}` +
+        (t.clip ? ` · ${t.clip} samples op 0 dBFS (clipping)` : '') + (t.dropped ? ` · ${t.dropped} keer audio-uitval` : '') +
+        ` · ${t.prog || ''} · ${new Date(t.created).toLocaleString('nl-NL')}` + (t.id == null ? ' · niet bewaard op apparaat' : '');
+      if (!t.url) t.url = URL.createObjectURL(t.file);
+      const au = document.createElement('audio'); au.controls = true; au.preload = 'none'; au.src = t.url;
+      const row = document.createElement('div'); row.className = 'r';
+      const mk = (label, fn) => { const b = document.createElement('button'); b.type = 'button'; b.textContent = label; b.addEventListener('click', fn); row.append(b); };
+      mk('Deel…', () => {
+        const data = { files: [t.file], title: t.name };
+        if (navigator.canShare && navigator.canShare(data)) navigator.share(data).then(() => recNote('Gedeeld.'), (e) => { if (e.name !== 'AbortError') recNote('Delen mislukt: ' + e.message); });
+        else { download(t.file, t.name, 'audio/wav'); recNote('Delen niet beschikbaar; bestand gedownload.'); }
+      });
+      mk('Download', () => download(t.file, t.name, 'audio/wav'));
+      mk('Verwijder', async () => {
+        try { if (t.id != null) await tx('readwrite', (st) => st.delete(t.id)); } catch (e) { recNote('Verwijderen mislukt: ' + e.message); return; }
+        takes.splice(takes.indexOf(t), 1); if (t.url) URL.revokeObjectURL(t.url); renderTakes(); recNote('Opname verwijderd.');
+      });
+      li.append(tt, m, au, row); ul.append(li);
+    }
+  }
+  const recBtn = (state, text) => { const b = $('rec'); b.classList.toggle('on', state === 'on'); b.classList.toggle('arm', state === 'wait'); b.textContent = text; };
+  async function startRec() {
+    if (!eng || rec) return;
+    if (ctx.state !== 'running') { recNote('Audio staat op pauze; tik eerst om te hervatten.'); return; }
+    try {
+      if (!recModule) { const url = URL.createObjectURL(new Blob([REC_WORKLET], { type: 'text/javascript' })); recModule = ctx.audioWorklet.addModule(url).finally(() => URL.revokeObjectURL(url)); }
+      await recModule;
+      if (!recSink) { recSink = ctx.createGain(); recSink.gain.value = 0; recSink.connect(ctx.destination); }
+      const sr = ctx.sampleRate, frames = Math.round(REC_SECONDS * sr);
+      const node = new AudioWorkletNode(ctx, 'kurg-rec', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
+        channelCount: 2, channelCountMode: 'explicit', channelInterpretation: 'discrete', processorOptions: { frames } });
+      rec = { node, sr, frames, t0: null, prog: eng.control.name().trimEnd(), dropped0: last ? last.dropped : 0, created: Date.now() };
+      eng.node.connect(node); node.connect(recSink);
+      node.port.onmessage = (e) => { const m = e.data;
+        if (m.t === 'started') { rec.t0 = m.frame / sr; recTimer = setInterval(tickRec, 100); tickRec(); }
+        else if (m.t === 'done') finishRec(m); };
+      recBtn('wait', '● …'); node.port.postMessage('start');
+      recNote(`Opname loopt (max. ${REC_SECONDS} s). Tik op ■ om eerder te stoppen.`);
+    } catch (e) { rec = null; recBtn('', '● REC'); recNote('Opname kon niet starten: ' + e.message); log(false, 'opname: ' + e.message); }
+  }
+  function tickRec() { if (!rec || rec.t0 == null) return; const left = Math.max(0, REC_SECONDS - (ctx.currentTime - rec.t0));
+    recBtn('on', `■ ${left.toFixed(1).replace('.', ',')}`); }
+  function stopRec() { if (rec) rec.node.port.postMessage('stop'); }
+  async function finishRec(m) {
+    const r = rec; rec = null; clearInterval(recTimer); recTimer = null;
+    try { eng.node.disconnect(r.node); } catch {} try { r.node.disconnect(); } catch {}
+    recBtn('', '● REC');
+    if (!m.frames) { recNote('Opname gestopt voordat er audio was.'); return; }
+    const d = new Date(r.created), p2 = (x) => String(x).padStart(2, '0');
+    const stamp = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
+    const safe = (r.prog || 'Init').replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'Prog';
+    const name = `KURG_R3v3_${safe}_${stamp}.wav`;
+    const wav = wav24(new Float32Array(m.L), new Float32Array(m.R), m.frames, r.sr);
+    const rowData = { name, created: r.created, sr: r.sr, frames: m.frames, peak: m.peak, clip: m.clip, prog: r.prog,
+      dropped: Math.max(0, (last ? last.dropped : 0) - r.dropped0), reason: m.why, wav };
+    const t = Object.assign({}, rowData, { wav: undefined, file: fileOf(rowData), id: null });
+    try { t.id = await saveTake(rowData); } catch (e) { log(false, 'opname bewaren: ' + e.message); }
+    takes.unshift(t); renderTakes();
+    const secs = (m.frames / r.sr).toFixed(2).replace('.', ',');
+    recNote(`${m.why === 'limit' ? 'Klaar' : 'Gestopt'}: ${secs} s opgenomen${t.id == null ? ' (niet bewaard op dit apparaat; deel of download hem nu)' : ''}. Ga naar Opnames om te delen.`
+      + (m.clip ? ' Let op: clipping.' : ''));
+    log(true, `opname ${name}: ${m.frames} frames @ ${r.sr} Hz, piek ${fmtDb(m.peak)}, clip ${m.clip}, uitval ${t.dropped}`);
+  }
+  $('rec').addEventListener('click', () => { if (rec) stopRec(); else startRec(); });
+  window.__kurgRec = { start: startRec, stop: stopRec, takes, seconds: REC_SECONDS };
+  loadTakes();
+
   // Status (4 Hz, gepauzeerd op achtergrond of als Info verborgen is)
   let worst = 0, last = null;
   const onStatus = (s) => { last = s; if (eng) { const sl = eng.control.slot(); if (+$('prog').value !== sl) $('prog').value = sl; if (panelSlot !== sl && !h2('panel').disabled) panel(); }
@@ -257,7 +393,7 @@
   function watchContext() {
     ctx.addEventListener('statechange', () => {
       log(null, `audiocontext: ${ctx.state}`);
-      if (ctx.state !== 'running') { panic(); if (!document.hidden) showOverlay('Tik om te hervatten', 'De audio is onderbroken (bijvoorbeeld door een telefoontje of melding).'); }
+      if (ctx.state !== 'running') { panic(); stopRec(); if (!document.hidden) showOverlay('Tik om te hervatten', 'De audio is onderbroken (bijvoorbeeld door een telefoontje of melding).'); }
     });
   }
   $('start').addEventListener('click', () => {
@@ -283,7 +419,7 @@
         for (let p = 0; p < 128; p++) sel.appendChild(new Option('', p));
         restoreBank(); progLabels();
         eng.loadFactory(0); initPanel(); eng.transport({ bpm: settings.bpm });
-        for (const id of ['prog', 'panic', 'mic', 'play']) $(id).disabled = false;
+        for (const id of ['prog', 'panic', 'mic', 'play', 'rec']) $(id).disabled = false;
         if (navigator.requestMIDIAccess) {
           navigator.requestMIDIAccess({ sysex: false }).then((acc) => {
             const hook = () => { let k = 0; for (const inp of acc.inputs.values()) { inp.onmidimessage = (m) => eng.midi(m.data); k++; } return k; };
@@ -301,11 +437,11 @@
   });
 
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) { panic(); return; }
+    if (document.hidden) { panic(); stopRec(); return; }
     if (eng && ctx.state !== 'running') showOverlay('Tik om te hervatten', 'Tik om de audio te hervatten.');
     else if (eng) wake();
   });
-  addEventListener('pagehide', panic); addEventListener('blur', () => { if (pointers.size) panic(); });
+  addEventListener('pagehide', () => { panic(); stopRec(); }); addEventListener('blur', () => { if (pointers.size) panic(); });
 
   $('prog').addEventListener('change', () => { panic(); eng.loadFactory(+$('prog').value); panel(true); });
   $('panic').addEventListener('click', panic);
