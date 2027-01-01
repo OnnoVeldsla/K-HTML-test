@@ -24,6 +24,7 @@
   const noteOn = (n) => { if (!eng || n < 0 || n > 127) return; const c = held.get(n) || 0; held.set(n, c + 1); if (!c) eng.midi([0x90 | ch, n, 100]); };
   const noteOff = (n) => { if (!eng || !held.has(n)) return; const c = held.get(n) - 1; if (c > 0) { held.set(n, c); return; } held.delete(n); eng.midi([0x80 | ch, n, 0]); };
   const pointers = new Map();
+  const midiTaps = [];   // PWA-T1: luisteraars op alle MIDI naar de engine (Tracks-opname)
   const panic = () => {
     for (const p of pointers.values()) p.key.classList.remove('down');
     pointers.clear();
@@ -606,6 +607,7 @@ registerProcessor('kurg-rec', KurgRec);`;
         pending = kurgStartEngine({ ctx, onStatus, onError: (m) => { log(false, 'worklet: ' + m); fail(new Error('worklet: ' + m)); } });
         eng = await limit(Promise.race([pending, failed]), START_MS(), 'De synth-engine');
         window.__kurg = eng;
+        { const raw = eng.midi; eng.midi = (a) => { raw(a); for (const f of midiTaps) { try { f(a); } catch (err) { log(false, 'midi-tap: ' + err.message); } } }; }   // PWA-T1
         if (ctx.state !== 'running') throw new Error(`audio blijft '${ctx.state}'`);
         log(true, `WASM gecompileerd, worklet geladen, ${ctx.sampleRate} Hz, opstart ${(performance.now() - t0).toFixed(0)} ms`);
         const sel = $('prog');
@@ -620,6 +622,10 @@ registerProcessor('kurg-rec', KurgRec);`;
           }, (e) => log(false, 'Web MIDI geweigerd: ' + e.message));
         } else log(null, 'Web MIDI niet beschikbaar (verwacht op iPhone); gebruik het schermtoetsenbord');
         $('start').textContent = 'Tik om te hervatten'; overlay.hidden = true; wake();
+        // PWA-T1: koppelvlak voor de Tracks-module (pwa/tracks.js). Alleen lezen/aanroepen; de engine-API blijft gelijk.
+        window.__kurgApp = { get eng() { return eng; }, get ctx() { return ctx; }, onMidi: (f) => midiTaps.push(f), panic, log,
+          refreshPanel: () => { panel(true); bpmFromProgram(); }, shareFile, download };
+        dispatchEvent(new Event('kurg:ready'));
       } catch (e) {
         log(false, 'start mislukt: ' + e.message);
         if (eng && ctx.state !== 'running') { showOverlay('Tik om te hervatten', ''); ovErr.textContent = 'Audio staat nog op pauze. Tik opnieuw.'; return; }

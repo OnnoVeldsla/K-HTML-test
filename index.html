@@ -130,8 +130,8 @@ pre{background:#0d0e0f;border:1px solid #333;border-radius:8px;padding:10px;whit
 #panic{font-size:0!important}#panic:after{content:'■';font-size:14px}
 #mid{grid-template-rows:auto minmax(0,1fr)}
 #tabs{padding:3px 4px;gap:4px;align-items:center;flex-wrap:nowrap}
-#tabs .tab{min-height:40px;font-size:0;padding:0 10px}#tabs .tab:after{content:attr(data-short);font-size:13px}
-#tabs .pg{display:flex;gap:4px;margin-left:auto}#tabs .pg select{min-height:40px;font-size:13px}#tabs .pg label{font-size:0}
+#tabs .tab{min-height:40px;min-width:40px;font-size:0;padding:0 7px}#tabs .tab:after{content:attr(data-short);font-size:13px}
+#tabs .pg{display:flex;gap:4px;margin-left:auto}#tabs .pg select{min-height:40px;font-size:13px;max-width:8.5em}#tabs .pg label{font-size:0}
 .pane{padding:6px}
 #pCtl .row{margin:0 0 6px;flex-wrap:nowrap;overflow-x:auto}
 #pCtl select{min-height:40px;font-size:14px}
@@ -147,6 +147,39 @@ pre{background:#0d0e0f;border:1px solid #333;border-radius:8px;padding:10px;whit
 .h2knob{padding:5px 6px;gap:2px}
 #wheelbox{width:40px}#wheel{width:36px}
 }
+/* PWA-T1: Tracks */
+.trbar{gap:6px}#trPos{min-width:3.6em;text-align:center;font-variant-numeric:tabular-nums;font-weight:700;color:var(--hi);font-size:16px}
+#trRec.on{background:var(--acc);border-color:var(--acc);color:#fff}#trClick.on{border-color:var(--acc2);color:var(--hi)}
+#trBpm{width:4.2em;background:#111;border:1px solid #555;border-radius:8px;min-height:44px;padding:0 6px;text-align:center}
+#trList{list-style:none;margin:0 0 10px;padding:0;display:grid;gap:8px}
+#trList .trk{background:#141518;border-radius:10px;padding:6px 8px;display:grid;gap:6px;border-left:4px solid var(--c)}
+#trList .trk.sel{outline:1px solid var(--acc2);background:#1b1d21}
+#trList .h{display:flex;gap:6px;align-items:center;min-width:0}
+#trList .pick{font-weight:700;background:#0d0e0f;color:var(--c);min-width:44px}#trList .sel .pick{background:var(--c);color:#111}
+#trList .nm{flex:1 1 6em;min-width:0;width:auto}
+#trList .ms{min-width:44px;padding:0;font-weight:700}#trList .ms.on{background:#d9a400;border-color:#d9a400;color:#111}
+#trList .snd{font-size:12px}
+#trList .rollw{position:relative}#trList .roll{display:block;width:100%;height:34px;border-radius:6px}
+#trList .ph{position:absolute;top:0;bottom:0;width:2px;background:var(--hi)}
+#trList .mx{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center}
+#trList .mx label{flex:1 1 9em;min-width:0}#trList .mx input[type=range]{flex:1;min-width:60px;height:32px;accent-color:var(--acc2)}
+#trList .mx output{min-width:4.2em;font-size:12px;color:var(--txt);font-variant-numeric:tabular-nums}
+#trList .empty{padding:10px}
+#trNote{min-height:1.3em;color:#e5c4a0;font-size:13px;margin:0 0 6px}
+@media (orientation:landscape) and (max-height:500px){
+ #pTrk .trbar button,#pTrk select,#trBpm{min-height:40px}#trList .pick,#trList .ms{min-height:40px;min-width:40px}
+ #trList .trk{grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:4px 8px;padding:4px 6px}
+ #trList .h{grid-column:1}#trList .snd{display:none}#trList .rollw{grid-column:2;grid-row:1}#trList .mx{grid-column:1/-1}
+ #trList .roll{height:40px}
+ #trTop{flex-wrap:nowrap;overflow-x:auto;margin-bottom:6px}#pTrk .trbar label{font-size:0;gap:0}
+ #pTrk .trbar button{padding:0 8px;font-size:14px}#trPos{font-size:14px;min-width:3em}
+}
+#mid:has(#pCtl[hidden]) #tabs .pg{display:none}
+#pTrk .trbar>*{flex:0 0 auto;white-space:nowrap}
+@media (orientation:landscape) and (max-height:500px),(orientation:portrait) and (max-width:600px){
+ #pTrk #trClick{font-size:0}#pTrk #trClick:after{content:attr(data-short);font-size:14px}#pTrk .trbar label{font-size:0;gap:0}
+}
+@media (orientation:portrait) and (max-width:600px){#trList .mx label{flex-basis:100%}}
 </style></head>
 <body>
 <div id="app">
@@ -162,6 +195,7 @@ pre{background:#0d0e0f;border:1px solid #333;border-radius:8px;padding:10px;whit
   <div id="tabs" role="tablist">
    <button class="tab" role="tab" type="button" data-pane="pCtl" aria-selected="true" data-short="Panel">Besturing</button>
    <button class="tab" role="tab" type="button" data-pane="pMem" aria-selected="false" data-short="Prog">Programma's</button>
+   <button class="tab" role="tab" type="button" data-pane="pTrk" aria-selected="false" data-short="Trk">Tracks</button>
    <button class="tab" role="tab" type="button" data-pane="pRec" aria-selected="false" data-short="Rec">Opnames</button>
    <button class="tab" role="tab" type="button" data-pane="pInfo" aria-selected="false" data-short="Info">Info</button>
    <span id="rotate" hidden></span>
@@ -192,6 +226,26 @@ pre{background:#0d0e0f;border:1px solid #333;border-radius:8px;padding:10px;whit
     <button type="button" id="syxPick">Importeer .syx</button><input id="h2import" type="file" accept=".syx" hidden></div>
    <p class="muted">Geschreven programma's worden automatisch op dit apparaat bewaard. Maak regelmatig een JSON-back-up.</p>
    <div id="h2note" role="status"></div>
+  </div>
+  <div id="pTrk" class="pane" role="tabpanel" hidden>
+   <div class="row trbar" id="trTop">
+    <button id="trPlay" type="button" disabled>▶ Speel</button><button id="trRec" type="button" disabled>● Opnemen</button>
+    <output id="trPos" aria-label="Positie (maat.tel)">1.1</output>
+    <button id="trClick" type="button" aria-pressed="true" data-short="♩ Klik" disabled>Metronoom</button>
+    <label>Aftellen <select id="trCountIn" disabled><option value="0">uit</option><option value="1">1 maat</option><option value="2">2 maten</option></select></label>
+    <div class="grp"><button id="trBpmDn" type="button" aria-label="Projecttempo omlaag" disabled>−</button><label>Tempo <input id="trBpm" type="number" inputmode="numeric" min="30" max="300" value="120" disabled></label><button id="trBpmUp" type="button" aria-label="Projecttempo omhoog" disabled>+</button></div>
+    <label>Maat <select id="trMeter" disabled><option>2/4</option><option>3/4</option><option selected>4/4</option><option>5/4</option><option>6/8</option><option>7/8</option></select></label>
+   </div>
+   <ul id="trList"></ul>
+   <div class="row trbar">
+    <button id="trAdd" type="button" disabled>+ Track</button>
+    <label>Raster <select id="trGrid" disabled><option value="1">1/4</option><option value="0.5">1/8</option><option value="0.25">1/16</option><option value="t8">1/8 triool</option><option value="t16">1/16 triool</option></select></label>
+    <button id="trQuant" type="button" disabled>Kwantiseer</button>
+    <button id="trExport" type="button" disabled>Exporteer WAV</button><button id="trShare" type="button" hidden>Deel/bewaar WAV</button>
+    <button id="trNew" type="button" disabled>Nieuw project</button>
+   </div>
+   <div id="trNote" role="status" aria-live="polite"></div>
+   <p class="muted"><span id="trLimit"></span>. De geselecteerde track (●) is de synth: klankwijzigingen op Besturing horen bij die track. Opnemen begint bij maat 1 en maakt een nieuwe take; eerdere takes blijven kiesbaar. De andere tracks hoor je mee.</p>
   </div>
   <div id="pRec" class="pane" role="tabpanel" hidden>
    <div class="row"><label>Maximale opnameduur <select id="recLen"><option value="15">15 s</option><option value="30">30 s</option><option value="60">60 s</option><option value="120">120 s</option></select></label>
@@ -353,4 +407,5 @@ async function kurgStartEngine({ sampleRate = 0, onStatus, onError, ctx: givenCt
 </script>
 
 <script src="./app.js"></script>
+<script src="./tracks.js"></script>
 </body></html>
