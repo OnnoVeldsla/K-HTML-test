@@ -103,10 +103,23 @@
   }
 
   // ---------- tijd: wat je NU hoort, in context-tijd (compenseert uitgangslatentie) ----------
+  // T2: getOutputTimestamp wordt alleen gebruikt als hij plausibel is. Op sommige WebKit-versies ligt performanceTime
+  // op een andere tijdlijn; dan kwamen noten tientallen maten te laat (buiten beeld, je hoorde alleen de klik).
+  // Terugval: currentTime (loopt in blokken) geïnterpoleerd met performance.now, min. de gemelde uitgangslatentie.
+  const clk = { src: '', ct: -1, pt: 0, bad: 0 };
   function heardNow() {
-    const ac = app.ctx;
-    try { const ts = ac.getOutputTimestamp && ac.getOutputTimestamp(); if (ts && ts.contextTime > 0 && ts.performanceTime > 0) return ts.contextTime + (performance.now() - ts.performanceTime) / 1000; } catch {}
-    return ac.currentTime - (ac.outputLatency || ac.baseLatency || 0);
+    const ac = app.ctx, ct = ac.currentTime, lat = (ac.outputLatency || 0) + (ac.baseLatency || 0), now = performance.now();
+    try {
+      const ts = ac.getOutputTimestamp && ac.getOutputTimestamp();
+      if (ts && ts.contextTime > 0 && ts.performanceTime > 0) {
+        const e = ts.contextTime + (now - ts.performanceTime) / 1000;
+        if (Number.isFinite(e) && e <= ct + 0.05 && e >= ct - Math.max(0.5, lat + 0.25)) { clk.src = 'outputTimestamp'; return e; }
+        clk.bad++;
+      }
+    } catch { clk.bad++; }
+    if (ct !== clk.ct) { clk.ct = ct; clk.pt = now; }
+    clk.src = 'currentTime';
+    return ct + Math.min(0.05, (now - clk.pt) / 1000) - lat;
   }
   const posQ = () => run ? (heardNow() - run.T0) / qSec() : 0;
 
@@ -132,6 +145,7 @@
         run.trT = setTimeout(() => { if (run) app.eng.transport({ bpm: P.bpm, playing: true, ppq: 0 }); }, ms);
       }
       mode = rec ? 'rec' : 'play';
+      { const h = heardNow(); app.log(null, `tracks: ${rec ? 'opname' : 'afspelen'} klok=${clk.src} ctx=${ac.currentTime.toFixed(3)} gehoord=${h.toFixed(3)} T0=${T0.toFixed(3)} latentie=${((ac.outputLatency || 0) + (ac.baseLatency || 0)).toFixed(3)}`); }
       run.timer = setInterval(tick, 50); tick(); ui();
       note(rec ? (P.countIn ? `Aftellen… opnemen op ${t.name}` : `Opnemen op ${t.name}`) : 'Afspelen');
     } catch (e) { note('Starten mislukt: ' + e.message); app.log(false, 'tracks: ' + e.message); stopAll(true); }
@@ -163,7 +177,7 @@
     if (mode !== 'rec' || !run) return;
     const b = Array.from(a); if (!b.length || b[0] < 0x80 || b[0] >= 0xF0) return;
     if ((b[0] & 0xF0) === 0xB0 && b[1] >= 120) return;                  // all-notes-off e.d. niet opnemen
-    let q = posQ(); if (q < 0) q = 0;                                    // tijdens aftellen gespeeld = op tel 1
+    let q = posQ(); if (!Number.isFinite(q)) { app.log(false, 'tracks: ongeldige tijd, noot overgeslagen'); return; } if (q < 0) q = 0;                                    // tijdens aftellen gespeeld = op tel 1
     if (q >= run.endQ) return;
     run.captured.push({ q, b });
   }
@@ -177,7 +191,9 @@
     const notes = ev.filter((e) => (e.b[0] & 0xF0) === 0x90 && e.b[2] > 0).length;
     if (!notes) { note('Geen noten gespeeld; er is geen take gemaakt.'); return; }
     const t = r.track; addTake(t, { name: `Take ${t.takes.length + 1}`, ev });
-    note(`${t.name}: ${notes} noten opgenomen (${fmtPos(endQ)}).`);
+    const first = ev.find((e) => (e.b[0] & 0xF0) === 0x90 && e.b[2] > 0).q;
+    note(`${t.name}: ${notes} noten opgenomen, eerste op ${fmtPos(first)}, opname tot ${fmtPos(endQ)}.`);
+    app.log(true, `tracks: take ${t.name} ${notes} noten, eerste ${first.toFixed(3)} kwart, klok ${clk.src}${clk.bad ? ` (outputTimestamp ${clk.bad}× verworpen)` : ''}`);
   }
   function addTake(t, take) {
     take.id = uid(); take.created = Date.now(); t.takes.push(take);
@@ -264,7 +280,8 @@
       const ms = (txt, key, aria) => { const b = el('button', { type: 'button', className: 'ms live' + (t[key] ? ' on' : ''), textContent: txt }, head); b.setAttribute('aria-pressed', String(t[key])); b.setAttribute('aria-label', aria);
         b.addEventListener('click', () => { t[key] = !t[key]; b.classList.toggle('on', t[key]); b.setAttribute('aria-pressed', String(t[key])); applyMix(); save(); }); };
       ms('M', 'mute', `Mute ${t.name}`); ms('S', 'solo', `Solo ${t.name}`);
-      const snd = el('div', { className: 'snd muted', textContent: t.sound ? `♪ ${t.sound.name || 'klank'}` : '' });
+      const nOn = events(t).filter((e) => (e.b[0] & 0xF0) === 0x90 && e.b[2] > 0).length;
+      const snd = el('div', { className: 'snd muted', textContent: (t.sound ? `♪ ${t.sound.name || 'klank'}` : '') + ` · ${nOn ? nOn + ' noten' : 'nog geen noten'}` });
       const rw = el('div', { className: 'rollw' }); const cv = el('canvas', { className: 'roll' }, rw); cv.setAttribute('aria-hidden', 'true'); cv.dataset.span = span; paint(cv, t, span);
       cv.addEventListener('click', () => select(t.id));
       const mix = el('div', { className: 'mx' });
