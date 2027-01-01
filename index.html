@@ -49,6 +49,10 @@ label{display:flex;gap:6px;align-items:center;color:var(--mut);font-size:13px}
 .fader{position:relative;height:44px;border-radius:8px;background:#0d0e0f;border:1px solid #3a3d42;touch-action:none;cursor:ew-resize}
 .fader i{position:absolute;left:0;top:0;bottom:0;border-radius:8px 0 0 8px;background:linear-gradient(90deg,#5a1420,var(--acc2));transform-origin:left;width:100%;transform:scaleX(var(--f,0))}
 .fader.drag{border-color:var(--hi)}
+.swrow{gap:6px}.swb,.stepb{min-height:40px;min-width:44px;font-weight:700;letter-spacing:.03em}
+.swb.on,.stepb.on{background:var(--acc);border-color:var(--acc);color:#fff}.stepb.past{opacity:.4}
+.steplab{font-size:12px;color:var(--mut)}.selrow{display:flex;gap:8px}.selrow button{flex:1;min-height:44px;font-size:20px}
+.h2knob.off{opacity:.55}
 #h2note{min-height:1.3em;color:#e5c4a0;white-space:pre-wrap;font-size:13px;margin-top:8px}
 pre{background:#0d0e0f;border:1px solid #333;border-radius:8px;padding:10px;white-space:pre-wrap;font-size:12px;margin:0 0 10px}
 .muted{color:var(--mut);font-size:12px}
@@ -108,7 +112,9 @@ pre{background:#0d0e0f;border:1px solid #333;border-radius:8px;padding:10px;whit
    <fieldset id="h2panel" disabled style="border:0;margin:0;padding:0;min-width:0">
     <div class="row"><label>Pagina <select id="h2page"></select></label>
      <label>Timbre <select id="h2t"><option value="0">1</option><option value="1">2</option></select></label>
-     <label>Context <select id="h2sel"></select></label></div>
+    </div>
+    <div id="h2sw" class="row swrow" role="group" aria-label="Schakelaars"></div>
+    <div id="h2steps" class="row swrow" role="group" aria-label="Arpeggiator-stappen"></div>
     <div id="h2knobs" class="h2grid"></div>
     <div class="muted" style="margin-top:8px">Sleep horizontaal over een regelaar. Dubbeltik zet de standaardwaarde terug.</div>
    </fieldset>

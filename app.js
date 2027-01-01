@@ -33,7 +33,9 @@
   };
 
   const setOct = (v) => { settings.oct = Math.min(7, Math.max(1, v | 0)); $('octv').textContent = `Oct ${settings.oct}`; saveSettings(); labelKeys(); };
-  const setBpm = (v) => { settings.bpm = Math.min(300, Math.max(20, Math.round(v) || 120)); $('bpmv').textContent = `${settings.bpm} BPM`; saveSettings(); if (eng) eng.transport({ bpm: settings.bpm }); };
+  const setBpm = (v, toProgram = true) => { settings.bpm = Math.min(300, Math.max(20, Math.round(v) || 120)); $('bpmv').textContent = `${settings.bpm} BPM`; saveSettings();
+    if (!eng) return; eng.transport({ bpm: settings.bpm });
+    const p = paramIds.get('arp.tempo'); if (toProgram && p != null && Math.round(eng.values[p]) !== settings.bpm * 10) eng.setParam(p, settings.bpm * 10); };
   $('octDn').addEventListener('click', () => setOct(settings.oct - 1));
   $('octUp').addEventListener('click', () => setOct(settings.oct + 1));
   for (const [id, d] of [['bpmDn', -1], ['bpmUp', 1]]) {
@@ -117,55 +119,128 @@
     for (const o of document.querySelectorAll('.tab')) { o.setAttribute('aria-selected', String(o === t)); $(o.dataset.pane).hidden = o !== t; }
   });
 
-  // H2-paneel (zelfde marshaling als de H2-baseline)
+  // Besturingspaneel PWA-C3. Zelfde engine-API als de H2/R6-baseline (control.resolve/spec/format/original, setParam, fxType),
+  // met wat in de PWA ontbrak: schakelaars (ARP, LATCH, VOCODER, MOD SEQ, F.MOTION), 8 arp-stappen, context per kaart
+  // (stap 1-16, FX-parameter 2-20, vocoderkanaal 1-16), de pagina 'Overige' voor programmaparameters zonder paneelpagina,
+  // en live terugkoppeling van engine-waarden (program change, FX-type-sync, MIDI).
   let panelSlot = -1;
   const h2 = (id) => $('h2' + id);
   const say = (text) => { h2('note').textContent = text; };
   const result = (r, ok) => say(r === -2 ? 'Protect staat aan.' : r < 0 ? (eng.control.message() || 'Bewerking niet uitgevoerd.') : ok);
   const fxIds = new Set(['t1.ifx1.type', 't1.ifx2.type', 't2.ifx1.type', 't2.ifx2.type', 'mfx.type']);
-  for (let s = 1; s <= 20; s++) h2('sel').add(new Option(String(s), s));
+  const PAGE_EXTRA = 99;
+  const EXTRA = ['prog.octave', 'prog.splitkey', 'prog.category', 'arp.tempo', 'T.osc1.dwgs', 'T.lfo1.syncnote', 'T.lfo2.syncnote',
+    'T.ifx1.knob', 'T.ifx2.knob', 'mfx.knob', 'T.knob1', 'T.knob2', 'T.knob3', 'T.knob4', 'voc.knob1', 'voc.knob2', 'voc.knob3', 'voc.knob4'];
+  const SEL = { 1: { name: 'Stap', min: 1, max: 16 }, 2: { name: 'FX-parameter', min: 2, max: 20 }, 3: { name: 'Kanaal', min: 1, max: 16 } };
+  const selVal = { 1: 1, 2: 2, 3: 1 };
+  const paramIds = new Map();
+  const pid = (id) => paramIds.get(id);
+  const tim = () => +h2('t').value;
+  const SWITCHES = [['ARP', () => 'arp.on'], ['LATCH', () => 'arp.latch'], ['VOCODER', () => 'voc.on'],
+    ['MOD SEQ', () => `t${tim() + 1}.mseq.on`], ['F.MOTION', () => 'voc.fmotion']];
   const faders = new Map();
-  function panel(force = false) {
-    if (!eng) return;
-    const c = eng.control, pg = +h2('page').value, t = +h2('t').value, sel = Math.max(1, Math.min(20, +h2('sel').value || 1));
-    const root = h2('knobs');
-    if (force || panelSlot !== c.slot()) { h2('name').value = c.name().trimEnd(); $('lpName').value = c.name().trimEnd(); }
-    panelSlot = c.slot();
-    for (let k = 1; k <= 4; k++) {
-      const r = c.resolve(pg, k, t, sel - 1, Math.max(1, sel - 1), Math.max(1, sel - 1), Math.max(1, sel - 1), sel - 1);
-      let card = root.children[k - 1];
-      const key = `${r.param}/${r.select}/${r.label}`;
-      if (!card || card.dataset.key !== key) {
-        const box = document.createElement('div'); box.className = 'h2knob'; box.dataset.key = key;
-        const label = document.createElement('span'); label.textContent = `${k} · ${r.label || 'Niet toegewezen'}`;
-        const out = document.createElement('output'); box.append(label, out);
-        if (r.param < c.count) {
-          const spec = c.spec(r.param), el = document.createElement('div');
-          el.className = 'fader ctl'; el.setAttribute('role', 'slider'); el.tabIndex = 0; el.setAttribute('aria-label', r.label || spec.name); el.innerHTML = '<i></i>';
-          const p = r.param;
-          faders.set(box, fader(el, { min: spec.min, max: spec.max, step: spec.type === 0 ? 0 : 1, def: spec.def, get: () => eng.values[p],
-            set: (v) => { if (fxIds.has(spec.id)) { if (c.fxType(p, v) > 0) eng.sync(); } else eng.setParam(p, v); updateCard(box, p); } }));
-          box.append(el, document.createElement('small'));
-        }
-        if (card) card.replaceWith(box); else root.append(box); card = box;
-      }
-      if (r.param < c.count) updateCard(card, r.param);
-      else card.querySelector('output').textContent = r.select ? `Context ${sel}` : 'Niet beschikbaar';
-    }
+  const setValue = (p, v) => { const spec = eng.control.spec(p); if (fxIds.has(spec.id)) { if (eng.control.fxType(p, v) > 0) eng.sync(); } else eng.setParam(p, v); };
+
+  function paramCard(p, label) {
+    const c = eng.control, spec = c.spec(p);
+    const box = document.createElement('div'); box.className = 'h2knob'; box.dataset.p = p;
+    const lab = document.createElement('span'); lab.textContent = label;
+    const out = document.createElement('output');
+    const el = document.createElement('div'); el.className = 'fader ctl'; el.setAttribute('role', 'slider'); el.tabIndex = 0;
+    el.setAttribute('aria-label', label); el.innerHTML = '<i></i>';
+    box.append(lab, out, el, document.createElement('small'));
+    faders.set(box, fader(el, { min: spec.min, max: spec.max, step: spec.type === 0 ? 0 : 1, def: spec.def, get: () => eng.values[p],
+      set: (v) => { setValue(p, v); if (fxIds.has(spec.id)) panel(); else updateCard(box); } }));
+    return box;
   }
-  function updateCard(card, p) {
-    const c = eng.control, v = eng.values[p];
+  function selCard(type, label) {
+    const s = SEL[type] || { name: 'Context', min: 1, max: 20 };
+    const box = document.createElement('div'); box.className = 'h2knob'; box.dataset.sel = type;
+    const lab = document.createElement('span'); lab.textContent = label || s.name;
+    const out = document.createElement('output');
+    const row = document.createElement('div'); row.className = 'selrow';
+    const mk = (txt, d, aria) => { const b = document.createElement('button'); b.type = 'button'; b.textContent = txt; b.setAttribute('aria-label', aria);
+      b.addEventListener('click', () => { selVal[type] = Math.min(s.max, Math.max(s.min, (selVal[type] || s.min) + d)); panel(); }); return b; };
+    row.append(mk('−', -1, `${s.name} omlaag`), mk('+', 1, `${s.name} omhoog`));
+    const small = document.createElement('small'); small.textContent = `${s.name} ${s.min}–${s.max}`;
+    box.append(lab, out, row, small);
+    return box;
+  }
+  function emptyCard(label) {
+    const box = document.createElement('div'); box.className = 'h2knob off';
+    const lab = document.createElement('span'); lab.textContent = label; const out = document.createElement('output'); out.textContent = '—';
+    box.append(lab, out); return box;
+  }
+  function updateCard(card) {
+    const c = eng.control;
+    if (card.dataset.sel) { const s = SEL[card.dataset.sel]; card.querySelector('output').textContent = `${s ? s.name : 'Context'} ${selVal[card.dataset.sel]}`; return; }
+    if (card.dataset.p == null) return;
+    const p = +card.dataset.p, v = eng.values[p];
     card.querySelector('output').textContent = c.format(p, v);
     card.querySelector('small').textContent = c.original(p) ? 'Originele waarde' : 'Gewijzigd';
     const f = faders.get(card); if (f) f.show();
   }
+  // Lijst van kaarten voor de huidige pagina/timbre: [{key, make}]
+  function layout() {
+    const c = eng.control, pg = +h2('page').value, t = tim(), list = [];
+    if (pg === PAGE_EXTRA) {
+      for (const raw of EXTRA) { const p = pid(raw.replace(/^T\./, `t${t + 1}.`)); if (p == null) continue;
+        const name = c.spec(p).name; list.push({ key: `p${p}`, make: () => paramCard(p, name) }); }
+      return list;
+    }
+    const st = selVal[1] - 1, fx = selVal[2] - 1, ch = selVal[3] - 1;
+    for (let k = 1; k <= 4; k++) {
+      const r = c.resolve(pg, k, t, st, fx, fx, fx, ch), label = `${k} · ${r.label || 'Niet toegewezen'}`;
+      if (r.select) list.push({ key: `s${r.select}|${label}`, make: () => selCard(r.select, label) });
+      else if (r.param < c.count) list.push({ key: `p${r.param}|${label}`, make: () => paramCard(r.param, label) });
+      else list.push({ key: `e${k}|${label}`, make: () => emptyCard(label) });
+    }
+    return list;
+  }
+  function panel(force = false) {
+    if (!eng) return;
+    const c = eng.control, root = h2('knobs');
+    if (force || panelSlot !== c.slot()) { h2('name').value = c.name().trimEnd(); $('lpName').value = c.name().trimEnd(); if (panelSlot !== c.slot()) bpmFromProgram(); }
+    panelSlot = c.slot();
+    const list = layout();
+    list.forEach((it, i) => { let card = root.children[i]; if (!card || card.dataset.key !== it.key) { const box = it.make(); box.dataset.key = it.key; if (card) card.replaceWith(box); else root.append(box); } });
+    while (root.children.length > list.length) root.lastChild.remove();
+    refresh();
+  }
+  // Alleen waarden bijwerken (geen DOM-herbouw); ook aangeroepen vanuit de engine-status.
+  function refresh() {
+    if (!eng) return;
+    for (const card of h2('knobs').children) updateCard(card);
+    for (const b of h2('sw').children) { const p = pid(SWITCHES[+b.dataset.i][1]()); const on = p != null && eng.values[p] > 0.5;
+      b.classList.toggle('on', on); b.setAttribute('aria-pressed', String(on)); }
+    const ls = pid('arp.laststep'), last = ls == null ? 8 : Math.round(eng.values[ls]);
+    for (const b of h2('steps').querySelectorAll('.stepb')) { const i = +b.dataset.i, p = pid(`arp.step${i + 1}`), on = p != null && eng.values[p] > 0.5;
+      b.classList.toggle('on', on); b.setAttribute('aria-pressed', String(on)); b.classList.toggle('past', i + 1 > last); }
+  }
+  let refreshDue = 0;
+  const refreshSoon = () => { const now = performance.now(); if (now - refreshDue < 100) return; refreshDue = now; if (!h2('panel').disabled && !$('pCtl').hidden) refresh(); };
+
+  function buildSwitches() {
+    const sw = h2('sw'), steps = h2('steps');
+    SWITCHES.forEach(([label, id], i) => { const b = document.createElement('button'); b.type = 'button'; b.className = 'swb'; b.dataset.i = i; b.textContent = label;
+      b.addEventListener('click', () => { const p = pid(id()); if (p == null) return; setValue(p, eng.values[p] > 0.5 ? 0 : 1); panel(); }); sw.append(b); });
+    const lab = document.createElement('span'); lab.className = 'steplab'; lab.textContent = 'Arp-stappen'; steps.append(lab);
+    for (let i = 0; i < 8; i++) { const b = document.createElement('button'); b.type = 'button'; b.className = 'stepb'; b.dataset.i = i; b.textContent = i + 1;
+      b.setAttribute('aria-label', `Arp-stap ${i + 1}`);
+      b.addEventListener('click', () => { const p = pid(`arp.step${i + 1}`); if (p == null) return; setValue(p, eng.values[p] > 0.5 ? 0 : 1); refresh(); }); steps.append(b); }
+  }
+  // Tempo: de BPM-knoppen sturen de transport-klok én arp.tempo (dat zit in het programma en dus in de Logic-preset).
+  function bpmFromProgram() { const p = pid('arp.tempo'); if (p == null) return; setBpm(eng.values[p] / 10, false); }
   function progLabels() { for (let s = 0; s < 128; s++) $('prog').options[s].textContent = `${String.fromCharCode(65 + (s >> 3))}${(s & 7) + 1}  ${eng.control.name(s)}`; }
   function initPanel() {
+    for (let i = 0; i < eng.control.count; i++) paramIds.set(eng.control.spec(i).id, i);
     for (let p = 1; p <= 46; p++) { const name = eng.control.page(p); if (name) h2('page').add(new Option(`${p} · ${name}`, p)); }
+    h2('page').add(new Option('Overige (geen paneelpagina)', PAGE_EXTRA));
     if (settings.page && [...h2('page').options].some((o) => +o.value === settings.page)) h2('page').value = settings.page;
-    h2('panel').disabled = false; panel(true);
+    buildSwitches();
+    h2('panel').disabled = false; panelSlot = -1; panel(true);
   }
-  for (const id of ['page', 't', 'sel']) h2(id).addEventListener('change', () => { if (id === 'page') { settings.page = +h2('page').value; saveSettings(); } panel(); });
+  for (const id of ['page', 't']) h2(id).addEventListener('change', () => { if (id === 'page') { settings.page = +h2('page').value; saveSettings(); } panel(); });
 
   // Opslag: bank als .syx (C++-encoder) in localStorage, JSON-back-up
   const b64 = { enc: (u8) => { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); },
@@ -364,10 +439,11 @@ registerProcessor('kurg-rec', KurgRec);`;
   window.__kurgRec = { start: startRec, stop: stopRec, takes, seconds: REC_SECONDS };
   loadTakes();
 
-  // Logic-preset (PWA-P2): de klank zoals je hem nu hoort als .aupreset voor de KURG R3 v3 AU (Kr33/ObSy).
-  // Inhoud = JUCE-pluginstate zoals KurgProcessor::setStateInformation die leest: <KURG_R3V2 schema="2"> met één PARAM per
-  // programmaparameter (gewone waarde, zelfde ID's als de AU). Geen BANK/UI: de bank in de AU blijft ongemoeid.
-  // glob.*-parameters (stemming, MIDI-filters, tempobron) zitten er bewust niet in; die blijven zoals ze in Logic staan.
+  // Logic-preset (PWA-P2, bijgewerkt voor KURG R3 v3.6 = component 0.4.0, AU aumu/Kr33/ObSy). Inhoud = JUCE-pluginstate zoals
+  // KurgProcessor::setStateInformation in v3.6 die leest (statisch gecontroleerd in de x86_64-binary): tag KURG_R3V2, schema
+  // exact 2, attributen program (0..127), programName, formantHold; BANK/UI optioneel; daarna APVTS::replaceState.
+  // Eén PARAM per programmaparameter (421, gewone waarde). Geen BANK/UI: de bank in de AU blijft ongemoeid.
+  // glob.* zit er bewust niet in; JUCE zet ontbrekende PARAM's bij replaceState op hun standaardwaarde (niet: 'blijft zoals in Logic').
   const AUP = { type: 'aumu', subtype: 'Kr33', manu: 'ObSy', tag: 'KURG_R3V2', schema: 2, folder: '~/Library/Audio/Presets/One Buck Synt/KURG R3 v3' };
   const fourcc = (s) => ((s.charCodeAt(0) << 24) | (s.charCodeAt(1) << 16) | (s.charCodeAt(2) << 8) | s.charCodeAt(3)) >>> 0;
   const xmlEsc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' }[c]));
@@ -403,7 +479,7 @@ registerProcessor('kurg-rec', KurgRec);`;
 
   // Status (4 Hz, gepauzeerd op achtergrond of als Info verborgen is)
   let worst = 0, last = null;
-  const onStatus = (s) => { last = s; if (eng) { const sl = eng.control.slot(); if (+$('prog').value !== sl) $('prog').value = sl; if (panelSlot !== sl && !h2('panel').disabled) panel(); }
+  const onStatus = (s) => { last = s; if (eng) { const sl = eng.control.slot(); if (+$('prog').value !== sl) $('prog').value = sl; if (!h2('panel').disabled) { if (panelSlot !== sl) panel(); else refreshSoon(); } }
     if (s.budgetUs) worst = Math.max(worst, s.maxUs / s.budgetUs); };
   setInterval(() => {
     if (!eng || !last || document.hidden || $('pInfo').hidden) return;
@@ -458,7 +534,7 @@ registerProcessor('kurg-rec', KurgRec);`;
         const sel = $('prog');
         for (let p = 0; p < 128; p++) sel.appendChild(new Option('', p));
         restoreBank(); progLabels();
-        eng.loadFactory(0); initPanel(); eng.transport({ bpm: settings.bpm });
+        eng.loadFactory(0); initPanel(); eng.transport({ bpm: settings.bpm });   // initPanel zet BPM uit arp.tempo van het programma
         for (const id of ['prog', 'panic', 'mic', 'play', 'rec']) $(id).disabled = false;
         if (navigator.requestMIDIAccess) {
           navigator.requestMIDIAccess({ sysex: false }).then((acc) => {
