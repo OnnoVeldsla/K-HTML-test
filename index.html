@@ -117,6 +117,9 @@ pre{background:#0d0e0f;border:1px solid #333;border-radius:8px;padding:10px;whit
    <div class="row"><label>Naam <input id="h2name" type="text" maxlength="8" autocapitalize="characters" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="done"></label>
     <button type="button" id="h2rename">Hernoem</button><button type="button" id="h2write">Schrijf naar huidig slot</button>
     <label><input id="h2protect" type="checkbox" style="width:24px;height:24px"> Protect</label></div>
+   <div class="row"><label>Presetnaam <input id="lpName" type="text" maxlength="32" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="done" style="width:12em"></label>
+    <button type="button" id="lpSave">Logic-preset (.aupreset)</button></div>
+   <p class="muted">Logic-preset = de klank zoals je hem nu hoort, inclusief arpeggiatorstappen, voor de KURG R3 v3-plug-in. Op de Mac: zet het bestand in ~/Library/Audio/Presets/One Buck Synt/KURG R3 v3/ (verschijnt dan in het instellingenmenu) of kies in de plug-in Instellingen › Setting laden.</p>
    <div class="row"><button type="button" id="jsonExport">Back-up (JSON)</button>
     <button type="button" id="jsonPick">Terugzetten (JSON)</button><input id="jsonImport" type="file" accept=".json,application/json" hidden></div>
    <div class="row"><button type="button" id="h2export">Exporteer programma (.syx)</button><button type="button" id="h2bank">Exporteer bank (.syx)</button>

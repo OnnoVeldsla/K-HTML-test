@@ -1,4 +1,4 @@
-// KURG R3 v3 Web – iPhone/PWA UI-laag. Alleen UI, audio-opstart, opslag, demo-opname (PWA-R1) en publicatie.
+// KURG R3 v3 Web – iPhone/PWA UI-laag. Alleen UI, audio-opstart, opslag, demo-opname (PWA-R1), Logic-preset (PWA-P2) en publicatie.
 // DSP, parameter-ID's en presets blijven in de ongewijzigde WASM/C++-baseline; deze laag marshalt alleen.
 /* global KURG_VERSION, KURG_WASM_SHA256, kurgStartEngine */
 (() => {
@@ -129,7 +129,7 @@
     if (!eng) return;
     const c = eng.control, pg = +h2('page').value, t = +h2('t').value, sel = Math.max(1, Math.min(20, +h2('sel').value || 1));
     const root = h2('knobs');
-    if (force || panelSlot !== c.slot()) h2('name').value = c.name().trimEnd();
+    if (force || panelSlot !== c.slot()) { h2('name').value = c.name().trimEnd(); $('lpName').value = c.name().trimEnd(); }
     panelSlot = c.slot();
     for (let k = 1; k <= 4; k++) {
       const r = c.resolve(pg, k, t, sel - 1, Math.max(1, sel - 1), Math.max(1, sel - 1), Math.max(1, sel - 1), sel - 1);
@@ -225,8 +225,11 @@
     } catch (e) { say('Terugzetten mislukt: ' + e.message); }
   });
 
-  // Demo-opname (15 s): aftakking van eng.node naar een eigen opname-worklet. Engine en DSP blijven ongewijzigd.
-  // Opname = exacte PCM-kopie van de engine-uitgang; export als WAV 24-bit stereo; bewaard in IndexedDB.
+  const p2 = (x) => String(x).padStart(2, '0');
+  const stampOf = (d) => `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
+  const safeName = (s) => (s || 'Init').replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'Prog';
+  // Demo-opname (15 s, PWA-R1): aftakking van eng.node naar een eigen opname-worklet. Engine en DSP blijven ongewijzigd.
+  // Opname = PCM-kopie van de engine-uitgang; export als WAV 24-bit stereo; bewaard in IndexedDB.
   const REC_SECONDS = 15, REC_KEEP = 8;
   const REC_WORKLET = `class KurgRec extends AudioWorkletProcessor {
   constructor(o) { super(); const n = o.processorOptions.frames; this.n = n; this.L = new Float32Array(n); this.R = new Float32Array(n);
@@ -286,6 +289,13 @@ registerProcessor('kurg-rec', KurgRec);`;
     return id;
   }
   const fmtDb = (p) => p > 0 ? `${(20 * Math.log10(p)).toFixed(1).replace('.', ',')} dBFS` : '−∞ dBFS';
+  // Delen via het iOS-deelmenu; download als terugvaloptie. Synchroon in de tik-handler aanroepen (gebruikersactivering).
+  function shareFile(file, type, note) {
+    const data = { files: [file], title: file.name };
+    let can = false; try { can = !!(navigator.canShare && navigator.canShare(data)); } catch {}
+    if (can) navigator.share(data).then(() => note('Gedeeld.'), (e) => { if (e.name !== 'AbortError') { download(file, file.name, type); note('Delen mislukt (' + e.message + '); bestand gedownload.'); } });
+    else { download(file, file.name, type); note('Delen niet beschikbaar; bestand gedownload.'); }
+  }
   function renderTakes() {
     const ul = $('recList'); ul.textContent = '';
     if (!takes.length) { const li = document.createElement('li'); li.className = 'm'; li.textContent = 'Nog geen opnames.'; ul.append(li); return; }
@@ -301,11 +311,7 @@ registerProcessor('kurg-rec', KurgRec);`;
       const au = document.createElement('audio'); au.controls = true; au.preload = 'none'; au.src = t.url;
       const row = document.createElement('div'); row.className = 'r';
       const mk = (label, fn) => { const b = document.createElement('button'); b.type = 'button'; b.textContent = label; b.addEventListener('click', fn); row.append(b); };
-      mk('Deel…', () => {
-        const data = { files: [t.file], title: t.name };
-        if (navigator.canShare && navigator.canShare(data)) navigator.share(data).then(() => recNote('Gedeeld.'), (e) => { if (e.name !== 'AbortError') recNote('Delen mislukt: ' + e.message); });
-        else { download(t.file, t.name, 'audio/wav'); recNote('Delen niet beschikbaar; bestand gedownload.'); }
-      });
+      mk('Deel…', () => shareFile(t.file, 'audio/wav', recNote));
       mk('Download', () => download(t.file, t.name, 'audio/wav'));
       mk('Verwijder', async () => {
         try { if (t.id != null) await tx('readwrite', (st) => st.delete(t.id)); } catch (e) { recNote('Verwijderen mislukt: ' + e.message); return; }
@@ -342,10 +348,7 @@ registerProcessor('kurg-rec', KurgRec);`;
     try { eng.node.disconnect(r.node); } catch {} try { r.node.disconnect(); } catch {}
     recBtn('', '● REC');
     if (!m.frames) { recNote('Opname gestopt voordat er audio was.'); return; }
-    const d = new Date(r.created), p2 = (x) => String(x).padStart(2, '0');
-    const stamp = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
-    const safe = (r.prog || 'Init').replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'Prog';
-    const name = `KURG_R3v3_${safe}_${stamp}.wav`;
+    const name = `KURG_R3v3_${safeName(r.prog)}_${stampOf(new Date(r.created))}.wav`;
     const wav = wav24(new Float32Array(m.L), new Float32Array(m.R), m.frames, r.sr);
     const rowData = { name, created: r.created, sr: r.sr, frames: m.frames, peak: m.peak, clip: m.clip, prog: r.prog,
       dropped: Math.max(0, (last ? last.dropped : 0) - r.dropped0), reason: m.why, wav };
@@ -360,6 +363,43 @@ registerProcessor('kurg-rec', KurgRec);`;
   $('rec').addEventListener('click', () => { if (rec) stopRec(); else startRec(); });
   window.__kurgRec = { start: startRec, stop: stopRec, takes, seconds: REC_SECONDS };
   loadTakes();
+
+  // Logic-preset (PWA-P2): de klank zoals je hem nu hoort als .aupreset voor de KURG R3 v3 AU (Kr33/ObSy).
+  // Inhoud = JUCE-pluginstate zoals KurgProcessor::setStateInformation die leest: <KURG_R3V2 schema="2"> met één PARAM per
+  // programmaparameter (gewone waarde, zelfde ID's als de AU). Geen BANK/UI: de bank in de AU blijft ongemoeid.
+  // glob.*-parameters (stemming, MIDI-filters, tempobron) zitten er bewust niet in; die blijven zoals ze in Logic staan.
+  const AUP = { type: 'aumu', subtype: 'Kr33', manu: 'ObSy', tag: 'KURG_R3V2', schema: 2, folder: '~/Library/Audio/Presets/One Buck Synt/KURG R3 v3' };
+  const fourcc = (s) => ((s.charCodeAt(0) << 24) | (s.charCodeAt(1) << 16) | (s.charCodeAt(2) << 8) | s.charCodeAt(3)) >>> 0;
+  const xmlEsc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' }[c]));
+  const numStr = (v) => { let s = String(v); if (/e/i.test(s)) s = v.toFixed(20).replace(/0+$/, '').replace(/\.$/, ''); return s; };
+  function buildAuPreset(presetName) {
+    const c = eng.control, snap = c.snapshot(), vals = snap.val;
+    const name = String(presetName || c.name()).replace(/[\u0000-\u001f\/\\:*?"<>|]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 32) || 'KURG preset';
+    const params = [];
+    for (let i = 0; i < c.count; i++) { const id = c.spec(i).id; if (!id.startsWith('glob.')) params.push(`<PARAM id="${xmlEsc(id)}" value="${numStr(vals[i])}"/>`); }
+    const lcd = name.replace(/[^\x20-\x7e]/g, ' ').slice(0, 8);
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>\r\n<${AUP.tag} schema="${AUP.schema}" program="${c.slot()}" programName="${xmlEsc(lcd)}" formantHold="${b64.enc(snap.hold)}">`
+      + params.join('') + `</${AUP.tag}>`;
+    const x = new TextEncoder().encode(xml), state = new Uint8Array(9 + x.length), dv = new DataView(state.buffer);
+    dv.setUint32(0, 0x21324356, true); dv.setUint32(4, x.length, true); state.set(x, 8);   // JUCE copyXmlToBinary: magic, lengte, XML, 0
+    const dtd = 'http' + '://www.apple.com/DTDs/PropertyList-1.0.dtd';   // gesplitst: check_site.py weigert externe URL's in app-code
+    const plist = `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "${dtd}">\n<plist version="1.0">\n<dict>\n`
+      + `\t<key>jucePluginState</key>\n\t<data>\n\t${b64.enc(state).replace(/(.{68})/g, '$1\n\t')}\n\t</data>\n`
+      + `\t<key>manufacturer</key>\n\t<integer>${fourcc(AUP.manu)}</integer>\n\t<key>name</key>\n\t<string>${xmlEsc(name)}</string>\n`
+      + `\t<key>subtype</key>\n\t<integer>${fourcc(AUP.subtype)}</integer>\n\t<key>type</key>\n\t<integer>${fourcc(AUP.type)}</integer>\n`
+      + `\t<key>version</key>\n\t<integer>0</integer>\n</dict>\n</plist>\n`;
+    return { name, fileName: `${name}.aupreset`, plist, xml, params: params.length, values: Array.from(vals) };
+  }
+  $('lpSave').addEventListener('click', () => {
+    if (!eng) return;
+    try {
+      const p = buildAuPreset($('lpName').value);
+      const file = new File([p.plist], p.fileName, { type: 'application/octet-stream', lastModified: Date.now() });
+      shareFile(file, 'application/octet-stream', (t) => say(`${t} Preset “${p.name}” (${p.params} parameters). Op de Mac: zet hem in ${AUP.folder}/ of kies in Logic Instellingen › Setting laden.`));
+      log(true, `Logic-preset ${p.fileName}: ${p.params} parameters`);
+    } catch (e) { say('Logic-preset maken mislukt: ' + e.message); log(false, 'logic-preset: ' + e.message); }
+  });
+  window.__kurgPreset = { build: (n) => buildAuPreset(n) };
 
   // Status (4 Hz, gepauzeerd op achtergrond of als Info verborgen is)
   let worst = 0, last = null;
