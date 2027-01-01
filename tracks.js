@@ -842,7 +842,16 @@
       note(P.tracks.length ? `Project geladen: ${P.tracks.length} track(s). De synth heeft de klank van de geselecteerde track.` : 'Tik op + Track om te beginnen.');
       prefreeze(); meters();
       const importTrack = (name, sound, ev) => { if (P.tracks.length >= MAX_TRACKS) return null; const t = newTrack(P.tracks.length, sound); t.name = name; P.tracks.push(t); addTake(t, { name: 'Import', ev }); draw(); prefreeze(); return t.id; };
-      window.__kurgTracks = { get project() { return P; }, get mode() { return mode; }, start, stop, select, elQ, openEditor, closeEditor, get ed() { return ed; }, get clip() { return clip; }, edGeo: () => geo(), regOp, rollOp, edUndo, toNotes, fromNotes, locQ: () => ({ cyc: locQ(P.cyc), pun: locQ(P.pun) }), deleteTake, quantize: (g) => quantize(cur(), g), exportWav, posQ, cache, events, stats, fresh, mixDown, pcm, get bus() { return bus; }, get budgetMB() { return RAM_MB(); }, importTrack, get run() { return run; } };
+      // P1: project vervangen door een (door project_io.js gecontroleerd) bestand; bevroren audio wordt opnieuw gemaakt.
+      const replaceProject = (obj) => {
+        if (mode !== 'idle') throw new Error('stop eerst afspelen of opnemen');
+        if (ed) closeEditor(); app.panic();
+        const B = blankProject(); P = Object.assign(B, obj); for (const k of ['cyc', 'pun']) P[k] = Object.assign(blankProject()[k], obj[k] || {});
+        clampLoc(P.cyc); clampLoc(P.pun); if (!cur()) P.sel = P.tracks.length ? P.tracks[0].id : null;
+        cache.clear(); idbClear(); applied = null; save(); if (cur()) applySound(cur()); applyMix(); draw(); ui(); prefreeze();
+        return P.tracks.length;
+      };
+      window.__kurgTracks = { replaceProject, commit: commitSound, limits: { MAX_TRACKS, MAX_TAKES, MAX_BARS }, get project() { return P; }, get mode() { return mode; }, start, stop, select, elQ, openEditor, closeEditor, get ed() { return ed; }, get clip() { return clip; }, edGeo: () => geo(), regOp, rollOp, edUndo, toNotes, fromNotes, locQ: () => ({ cyc: locQ(P.cyc), pun: locQ(P.pun) }), deleteTake, quantize: (g) => quantize(cur(), g), exportWav, posQ, cache, events, stats, fresh, mixDown, pcm, get bus() { return bus; }, get budgetMB() { return RAM_MB(); }, importTrack, get run() { return run; } };
       ui();
     };
     if (window.__kurgApp) ready(); else addEventListener('kurg:ready', ready, { once: true });

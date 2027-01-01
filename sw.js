@@ -1,7 +1,7 @@
 // KURG R3 v3 – service worker. Precache van de volledige app-shell; cache-first, volledig offline.
-const VERSION = 'web-0.1.0-h2.1-58a7f6a705';
+const VERSION = 'web-0.1.0-h2.1-b24d19bcbd';
 const CACHE = 'kurg-pwa-' + VERSION;
-const PRECACHE = ["./", "./index.html", "./app.js", "./tracks.js", "./logic_export.js", "./manifest.webmanifest", "./kurg-host-worklet.js", "./kurg-render-worker.js", "./icons/apple-touch-icon-180.png", "./icons/icon-192.png", "./icons/icon-512-maskable.png", "./icons/icon-512.png"];
+const PRECACHE = ["./", "./index.html", "./app.js", "./tracks.js", "./logic_export.js", "./project_io.js", "./manifest.webmanifest", "./kurg-host-worklet.js", "./kurg-render-worker.js", "./icons/apple-touch-icon-180.png", "./icons/icon-192.png", "./icons/icon-512-maskable.png", "./icons/icon-512.png"];
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(PRECACHE.map((u) => new Request(u, { cache: 'reload' })))));
 });
