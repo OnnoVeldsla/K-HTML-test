@@ -1,4 +1,4 @@
-// KURG R3 v3 – Tracks-module (fase M1): multitrack-opname in een eigen tabblad.
+// KURG R3 v3 – Tracks-module (fase M1 + M2): multitrack-opname in een eigen tabblad.
 // Model: per track een klank (parameter-snapshot) + noten (MIDI in kwartnoten) + takes; mixer in Web Audio.
 // Opnemen: de geselecteerde track speelt live via de bestaande engine; de andere tracks zijn "bevroren":
 // offline gerenderd door kurg-render-worker.js (dezelfde ongewijzigde WASM) en afgespeeld als audio.
@@ -15,12 +15,12 @@
   let mode = 'idle';                          // idle | prep | play | rec
   let run = null;                             // { T0, nodes, q0, timer, raf, captured, clickQ }
   let pidsGlob = null;                        // indexen van glob.*-parameters (niet per track)
-  const cache = new Map();                    // track-id -> { key, buf }
+  const cache = new Map();                    // track-id -> { key, sr, frames, buf|null, stored }
   const uid = () => Math.random().toString(36).slice(2, 9);
 
   // ---------- project ----------
   const newTrack = (i, sound) => ({ id: uid(), name: `Track ${i + 1}`, color: COLORS[i % COLORS.length], sound, vol: 0.8, pan: 0, mute: false, solo: false, takes: [], take: -1 });
-  const blankProject = () => ({ v: 1, bpm: 120, num: 4, den: 4, click: true, countIn: 1, grid: '0.25', tracks: [], sel: null });
+  const blankProject = () => ({ v: 2, master: 1, bpm: 120, num: 4, den: 4, click: true, countIn: 1, grid: '0.25', tracks: [], sel: null });
   const cur = () => P.tracks.find((t) => t.id === P.sel) || null;
   const events = (t) => (t && t.take >= 0 && t.takes[t.take]) ? t.takes[t.take].ev : [];
   const barQ = () => P.num * 4 / P.den;                                   // kwartnoten per maat
@@ -30,30 +30,41 @@
   const lastQ = () => Math.max(0, ...P.tracks.map((t) => { const ev = events(t); return ev.length ? ev[ev.length - 1].q : 0; }));
 
   // ---------- opslag (eigen IndexedDB, los van de opnames) ----------
-  const idb = () => new Promise((ok, no) => { const r = indexedDB.open('kurg-tracks', 1); r.onupgradeneeded = () => r.result.createObjectStore('p'); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+  let dbP = null;   // M2: v2 = project ('p') + bevroren audio ('f') + metadata ('fm')
+  const idb = () => dbP || (dbP = new Promise((ok, no) => { const r = indexedDB.open('kurg-tracks', 2);
+    r.onupgradeneeded = () => { const d = r.result; for (const n of ['p', 'f', 'fm']) if (!d.objectStoreNames.contains(n)) d.createObjectStore(n); };
+    r.onsuccess = () => ok(r.result); r.onerror = () => { dbP = null; no(r.error); }; }));
   async function load() { try { const d = await idb(); return await new Promise((ok) => { const q = d.transaction('p').objectStore('p').get('current'); q.onsuccess = () => ok(q.result || null); q.onerror = () => ok(null); }); } catch { return null; } }
   let saveT = 0;
   const save = () => { clearTimeout(saveT); saveT = setTimeout(async () => { try { const d = await idb(); d.transaction('p', 'readwrite').objectStore('p').put(JSON.parse(JSON.stringify(P)), 'current'); } catch (e) { note('Opslaan mislukt: ' + e.message); } }, 300); };
 
   // ---------- klank per track (de geselecteerde track = de synth) ----------
   let applied = null;                          // { slot, name }: klanknaam blijft die van de track tot er een ander programma wordt gekozen
-  function snapshot() { const c = app.eng.control, s = c.snapshot(), slot = c.slot(); return { vals: Array.from(s.val), hold: s.hold ? Array.from(s.hold) : null, name: applied && applied.slot === slot ? applied.name : c.name().trim() }; }
+  function snapshot() { const c = app.eng.control, s = c.snapshot(), slot = c.slot(); return { vals: Array.from(s.val), hold: s.hold ? Array.from(s.hold) : null, slot, name: applied && applied.slot === slot ? applied.name : c.name().trim() }; }
   function globIdx() { if (!pidsGlob) { pidsGlob = new Set(); const c = app.eng.control; for (let i = 0; i < c.count; i++) if (c.spec(i).id.startsWith('glob.')) pidsGlob.add(i); } return pidsGlob; }
   function commitSound() { const t = cur(); if (t && app && app.eng) { t.sound = snapshot(); save(); } }
   function applySound(t) {
     if (!t || !t.sound) return;
     const c = app.eng.control, g = globIdx(); let bad = 0;
+    if (Number.isInteger(t.sound.slot) && t.sound.slot !== c.slot()) c.select(t.sound.slot);   // M2: programmalijst toont het programma van de track
     for (let i = 0; i < c.count && i < t.sound.vals.length; i++) if (!g.has(i) && c.set(i, t.sound.vals[i]) < 0) bad++;
-    app.eng.sync(true); app.refreshPanel(); applied = { slot: c.slot(), name: t.sound.name };
+    app.eng.sync(true); app.refreshPanel(); if (window.__kurgApp && $('prog').options.length) $('prog').value = String(c.slot()); applied = { slot: c.slot(), name: t.sound.name };
     if (bad) note(`Let op: ${bad} parameters niet overgenomen (staat Protect aan?).`);
   }
   function select(id) {
     if (mode !== 'idle' || id === P.sel) return;
-    commitSound(); P.sel = id; app.panic(); applySound(cur()); save(); draw();
+    commitSound(); P.sel = id; app.panic(); applySound(cur()); save(); draw(); applyMix(); prefreeze();
   }
 
-  // ---------- renderen (bevriezen) ----------
-  const hash = (t) => { let h = 2166136261; const s = JSON.stringify([t.sound && t.sound.vals, t.sound && t.sound.hold, events(t), P.bpm]); for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(36) + s.length; };
+  // ---------- bevriezen (M2) ----------
+  // Elke track met noten wordt offline gerenderd (render-worker, ongewijzigde WASM) zonder mixer: droog, 0 dB, midden.
+  // Resultaat: in het werkgeheugen zolang het budget het toelaat, en altijd in IndexedDB (store 'f' + metadata 'fm'),
+  // zodat een herstart niet alles opnieuw rendert. Sleutel = klank + noten + tempo + samplerate.
+  // Vooruit bevriezen: zodra de app stilstaat, worden niet-geselecteerde tracks alvast gerenderd.
+  const RAM_MB = () => +window.__kurgTracksBudgetMB || (navigator.deviceMemory ? Math.min(400, navigator.deviceMemory * 64)
+    : (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1) || /iPad/.test(navigator.userAgent) ? 300 : 160);
+  const hash = (t) => { let h = 2166136261; const s = JSON.stringify([t.sound && t.sound.vals, t.sound && t.sound.hold, events(t), P.bpm, app.ctx.sampleRate]); for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(36) + s.length; };
+  const stats = { renders: 0, rtf: [] };   // rtf = rendertijd / audioduur
   function ensureWorker() {
     if (worker) return;
     if (!wasm) wasm = Uint8Array.from(atob(KURG_WASM_B64), (c) => c.charCodeAt(0));
@@ -62,27 +73,94 @@
     worker.onerror = (e) => { for (const w of waits.values()) w.no(new Error('render-worker: ' + (e.message || 'fout'))); waits.clear(); worker = null; };
   }
   const renderJob = (job, prog) => new Promise((ok, no) => { ensureWorker(); const id = ++wid; waits.set(id, { ok, no, prog }); worker.postMessage(Object.assign({ t: 'render', id, wasm: wasm.buffer.slice(0) }, job)); });
-  async function frozen(t, label) {
-    const ev = events(t); if (!ev.length || !t.sound) return null;
-    const key = hash(t), c = cache.get(t.id); if (c && c.key === key) return c.buf;
-    const sr = app.ctx.sampleRate, f = (q) => Math.round(q * qSec() * sr);
-    const frames = f(ev[ev.length - 1].q) + Math.round(TAIL_SEC * sr);
-    const r = await renderJob({ sr, frames, bpm: P.bpm, click: false, tracks: [{ id: 0, vals: t.sound.vals, hold: t.sound.hold, ev: ev.map((e) => ({ f: f(e.q), b: e.b })), vol: 1, bal: 0 }] },
-      (p) => note(`${label}: ${t.name} ${Math.round(p * 100)} %`));
-    const buf = new AudioBuffer({ numberOfChannels: 2, length: frames, sampleRate: sr }); buf.copyToChannel(r.L, 0); buf.copyToChannel(r.R, 1);
-    cache.set(t.id, { key, buf }); return buf;
+  const ramUsed = () => [...cache.values()].reduce((a, c) => a + (c.buf ? c.frames * 8 : 0), 0);
+  const memMB = () => ramUsed() / 1048576;
+  const fresh = (t) => { const c = cache.get(t.id); return !!(c && c.key === hash(t)); };
+  const pend = new Map();                      // key -> Promise (geen dubbele renders)
+  const busy = new Set();                      // track-id's die nu renderen
+  const idbPut = async (store, val, key) => { const d = await idb(); return new Promise((ok, no) => { const tr = d.transaction(store, 'readwrite'); tr.objectStore(store).put(val, key); tr.oncomplete = () => ok(); tr.onerror = tr.onabort = () => no(tr.error || new Error('opslag')); }); };
+  const idbGet = async (store, key) => { const d = await idb(); return new Promise((ok) => { const q = d.transaction(store).objectStore(store).get(key); q.onsuccess = () => ok(q.result); q.onerror = () => ok(null); }); };
+  const idbDel = async (id) => { try { const d = await idb(); const tr = d.transaction(['f', 'fm'], 'readwrite'); tr.objectStore('f').delete(id); tr.objectStore('fm').delete(id); } catch {} };
+  const idbClear = async () => { try { const d = await idb(); const tr = d.transaction(['f', 'fm'], 'readwrite'); tr.objectStore('f').clear(); tr.objectStore('fm').clear(); } catch {} };
+  function keepInRam(entry, L, R) {
+    if (ramUsed() + entry.frames * 8 > RAM_MB() * 1048576) return false;
+    const b = new AudioBuffer({ numberOfChannels: 2, length: entry.frames, sampleRate: entry.sr }); b.copyToChannel(L, 0); b.copyToChannel(R, 1); entry.buf = b; return true;
   }
-  async function freezeAll(list, label) {
-    const out = [];
-    for (let i = 0; i < list.length; i++) { note(`${label} ${i + 1}/${list.length}: ${list[i].name}`); const b = await frozen(list[i], label); if (b) out.push({ t: list[i], buf: b }); }
-    return out;
+  function ensureFrozen(t, label) {
+    const ev = events(t); if (!ev.length || !t.sound) return Promise.resolve(null);
+    const key = hash(t), c = cache.get(t.id); if (c && c.key === key) return Promise.resolve(c);
+    if (pend.has(key)) return pend.get(key);
+    const p = (async () => {
+      const sr = app.ctx.sampleRate, f = (q) => Math.round(q * qSec() * sr);
+      const meta = await idbGet('fm', t.id).catch(() => null);
+      if (meta && meta.key === key) { const e = { key, sr, frames: meta.frames, buf: null, stored: true }; cache.set(t.id, e); return e; }
+      const frames = f(ev[ev.length - 1].q) + Math.round(TAIL_SEC * sr);
+      busy.add(t.id); drawStatus();
+      const r = await renderJob({ sr, frames, bpm: P.bpm, click: false, tracks: [{ id: 0, vals: t.sound.vals, hold: t.sound.hold, ev: ev.map((e) => ({ f: f(e.q), b: e.b })), vol: 1, bal: 0 }] },
+        (x) => { if (label) note(`${label}: ${t.name} ${Math.round(x * 100)} %`); });
+      stats.renders++; stats.rtf.push(r.ms / (frames / sr * 1000)); if (stats.rtf.length > 16) stats.rtf.shift();
+      const e = { key, sr, frames, buf: null, stored: false };
+      try { await idbPut('f', { key, L: r.L.buffer, R: r.R.buffer }, t.id); await idbPut('fm', { key, frames, sr }, t.id); e.stored = true; }
+      catch (err) { app.log(false, 'tracks: bevroren audio niet opgeslagen: ' + err.message); }
+      if (!keepInRam(e, r.L, r.R) && !e.stored) { const b = new AudioBuffer({ numberOfChannels: 2, length: frames, sampleRate: sr }); b.copyToChannel(r.L, 0); b.copyToChannel(r.R, 1); e.buf = b; }
+      cache.set(t.id, e); app.log(null, `tracks: ${t.name} bevroren (${(frames / sr).toFixed(1)} s, ${(r.ms / 1000).toFixed(1)} s rendertijd, ${e.buf ? 'geheugen' : 'opslag'})`);
+      return e;
+    })().finally(() => { pend.delete(key); busy.delete(t.id); drawStatus(); });
+    pend.set(key, p); return p;
   }
-  const memMB = () => [...cache.values()].reduce((a, c) => a + c.buf.length * 8, 0) / 1048576;
+  async function pcm(t) {                      // { L, R } van een bevroren track (geheugen of opslag)
+    const e = await ensureFrozen(t); if (!e) return null;
+    if (e.buf) return { L: e.buf.getChannelData(0), R: e.buf.getChannelData(1), n: e.frames };
+    const d = await idbGet('f', t.id); if (!d || d.key !== e.key) { cache.delete(t.id); await idbDel(t.id); return pcm(t); }
+    const L = new Float32Array(d.L), R = new Float32Array(d.R); keepInRam(e, L, R); return { L, R, n: e.frames };
+  }
+  async function bufferOf(t) { const e = await ensureFrozen(t); if (!e) return null; if (e.buf) return e.buf; const x = await pcm(t); if (e.buf) return e.buf;
+    const b = new AudioBuffer({ numberOfChannels: 2, length: x.n, sampleRate: e.sr }); b.copyToChannel(x.L, 0); b.copyToChannel(x.R, 1); return b; }
+  // Vooruit bevriezen als de app stilstaat (niet de geselecteerde track: die verandert nog).
+  let preT = 0;
+  function prefreeze() {
+    clearTimeout(preT); preT = setTimeout(async () => {
+      if (mode !== 'idle' || !app) return;
+      const t = P.tracks.find((x) => x.id !== P.sel && events(x).length && !fresh(x) && !busy.has(x.id));
+      if (!t) return;
+      try { await ensureFrozen(t, null); } catch (e) { app.log(false, 'tracks: vooruit bevriezen: ' + e.message); return; }
+      prefreeze();
+    }, 400);
+  }
 
   // ---------- mixer ----------
+  // Pan = StereoPannerNode-formule (Web Audio-spec, stereo-ingang), ook in de JS-mix; daardoor klinkt export/backing-mix
+  // hetzelfde als afspelen met losse tracks.
   const audible = (t) => !t.mute && (!P.tracks.some((x) => x.solo) || t.solo);
+  let bus = null;                              // { master, an, liveG, liveP, liveAn }
   function chain(ac, t, dest) { const g = ac.createGain(), p = ac.createStereoPanner(); g.gain.value = audible(t) ? t.vol : 0; p.pan.value = t.pan; g.connect(p).connect(dest); return { g, p }; }
-  function applyMix() { if (!run) return; for (const n of run.nodes) { n.g.gain.setTargetAtTime(audible(n.t) ? n.t.vol : 0, app.ctx.currentTime, 0.01); n.p.pan.setTargetAtTime(n.t.pan, app.ctx.currentTime, 0.01); } }
+  function applyMix() {
+    const now = app ? app.ctx.currentTime : 0;
+    if (bus) { bus.master.gain.setTargetAtTime(P.master, now, 0.01); const s = cur(); bus.liveG.gain.setTargetAtTime(s && s.mute ? 0 : (s ? s.vol : 1), now, 0.01); bus.liveP.pan.setTargetAtTime(s ? s.pan : 0, now, 0.01); }
+    if (!run) return;
+    if (run.mixed && !run.warned) { run.warned = true; note('Begeleiding speelt als één mix (geheugenbudget): mixerwijzigingen hoor je vanaf de volgende keer afspelen.'); }
+    for (const n of run.nodes) { n.g.gain.setTargetAtTime(audible(n.t) ? n.t.vol : 0, now, 0.01); n.p.pan.setTargetAtTime(n.t.pan, now, 0.01); }
+  }
+  function panGains(p) { const x = p <= 0 ? p + 1 : p, a = x * Math.PI / 2; return { l: Math.cos(a), r: Math.sin(a), neg: p <= 0 }; }
+  async function mixDown(list, len, withMaster, into) {   // één track tegelijk in het geheugen; into = {L,R} (bv. kanalen van een AudioBuffer)
+    const L = into ? into.L : new Float32Array(len), R = into ? into.R : new Float32Array(len), m = withMaster ? P.master : 1;
+    for (const t of list) {
+      if (!audible(t)) continue;
+      const x = await pcm(t); if (!x) continue;
+      const g = t.vol * m, pg = panGains(t.pan), n = Math.min(len, x.n);
+      if (pg.neg) for (let i = 0; i < n; i++) { const l = x.L[i] * g, r = x.R[i] * g; L[i] += l + r * pg.l; R[i] += r * pg.r; }
+      else for (let i = 0; i < n; i++) { const l = x.L[i] * g, r = x.R[i] * g; L[i] += l * pg.l; R[i] += r + l * pg.r; }
+      const e = cache.get(t.id); if (e && e.buf && ramUsed() > RAM_MB() * 1048576) e.buf = null;
+    }
+    return { L, R };
+  }
+  function setupBus() {                        // live synth via kanaalstrook van de geselecteerde track → master
+    const ac = app.ctx, e = app.eng; if (bus && bus.ctx === ac) return;
+    const master = ac.createGain(), an = ac.createAnalyser(), liveG = ac.createGain(), liveP = ac.createStereoPanner(), liveAn = ac.createAnalyser();
+    an.fftSize = liveAn.fftSize = 512; master.connect(an); master.connect(ac.destination); liveG.connect(liveP).connect(master); liveP.connect(liveAn);
+    try { e.node.disconnect(ac.destination); e.node.connect(liveG); } catch (err) { app.log(false, 'tracks: live-routing: ' + err.message); }
+    bus = { ctx: ac, master, an, liveG, liveP, liveAn }; applyMix();
+  }
 
   // ---------- metronoom (kleine klikbuffers, vooruit ingepland) ----------
   let clicks = null;
@@ -127,27 +205,39 @@
   async function start(rec) {
     if (mode !== 'idle' || !app) return;
     const t = cur(); if (rec && !t) { note('Maak eerst een track.'); return; }
-    commitSound(); mode = 'prep'; ui();
+    commitSound(); mode = 'prep'; ui(); clearTimeout(preT);
     try {
-      await app.ctx.resume();
+      await app.ctx.resume(); setupBus();
       const list = P.tracks.filter((x) => !(rec && x.id === t.id) && events(x).length);
-      const bufs = await freezeAll(list, rec ? 'Begeleiding voorbereiden' : 'Tracks voorbereiden');
-      if (!rec && !bufs.length) { note('Nog niets opgenomen. Kies een track en tik op ● Opnemen.'); mode = 'idle'; ui(); return; }
-      const ac = app.ctx, lead = rec ? P.countIn * barQ() * qSec() : 0;
-      const T0 = ac.currentTime + 0.15 + lead;
-      const endQ = rec ? maxQ() : Math.min(maxQ() + TAIL_SEC / qSec(), Math.max(...bufs.map((b) => b.buf.duration)) / qSec());
-      run = { T0, nodes: [], srcs: [], rec, track: t, captured: [], endQ, click: true, clickK: rec ? -Math.round(P.countIn * P.num) : 0, clickGain: ac.createGain() };
-      run.clickGain.gain.value = 1; run.clickGain.connect(ac.destination);
-      for (const b of bufs) { const n = chain(ac, b.t, ac.destination); n.t = b.t; const s = ac.createBufferSource(); s.buffer = b.buf; s.connect(n.g); s.start(T0); run.nodes.push(n); run.srcs.push(s); }
+      const label = rec ? 'Begeleiding voorbereiden' : 'Tracks voorbereiden';
+      for (let i = 0; i < list.length; i++) { if (!fresh(list[i])) note(`${label} ${i + 1}/${list.length}: ${list[i].name}`); await ensureFrozen(list[i], label); }
+      if (!rec && !list.length) { note('Nog niets opgenomen. Kies een track en tik op ● Opnemen.'); mode = 'idle'; ui(); return; }
+      const ac = app.ctx, total = list.reduce((a, x) => a + cache.get(x.id).frames * 8, 0), len = Math.max(0, ...list.map((x) => cache.get(x.id).frames));
+      const mixed = total > RAM_MB() * 1048576;
+      const srcs = [];
+      if (mixed) {
+        note(`${label}: mix maken (${list.length} tracks)…`);
+        const b = new AudioBuffer({ numberOfChannels: 2, length: len, sampleRate: ac.sampleRate }); await mixDown(list, len, false, { L: b.getChannelData(0), R: b.getChannelData(1) });   // direct in de buffer: geen kopie
+        srcs.push({ buf: b });
+      } else for (const x of list) srcs.push({ t: x, buf: await bufferOf(x) });
+      const lead = rec ? P.countIn * barQ() * qSec() : 0, T0 = ac.currentTime + 0.15 + lead;
+      const endQ = rec ? maxQ() : Math.min(maxQ() + TAIL_SEC / qSec(), len / ac.sampleRate / qSec());
+      run = { T0, nodes: [], srcs: [], rec, track: t, captured: [], endQ, clickK: rec ? -Math.round(P.countIn * P.num) : 0, clickGain: ac.createGain(), mixed };
+      run.clickGain.connect(ac.destination);
+      for (const s of srcs) {
+        const src = ac.createBufferSource(); src.buffer = s.buf;
+        if (s.t) { const n = chain(ac, s.t, bus.master); n.t = s.t; n.an = ac.createAnalyser(); n.an.fftSize = 512; n.p.connect(n.an); src.connect(n.g); run.nodes.push(n); }
+        else src.connect(bus.master);
+        src.start(T0); run.srcs.push(src);
+      }
       if (rec) {
         run.track.sound = snapshot();
-        const ms = Math.max(0, (T0 - ac.currentTime) * 1000);
-        run.trT = setTimeout(() => { if (run) app.eng.transport({ bpm: P.bpm, playing: true, ppq: 0 }); }, ms);
+        run.trT = setTimeout(() => { if (run) app.eng.transport({ bpm: P.bpm, playing: true, ppq: 0 }); }, Math.max(0, (T0 - ac.currentTime) * 1000));
       }
       mode = rec ? 'rec' : 'play';
-      { const h = heardNow(); app.log(null, `tracks: ${rec ? 'opname' : 'afspelen'} klok=${clk.src} ctx=${ac.currentTime.toFixed(3)} gehoord=${h.toFixed(3)} T0=${T0.toFixed(3)} latentie=${((ac.outputLatency || 0) + (ac.baseLatency || 0)).toFixed(3)}`); }
-      run.timer = setInterval(tick, 50); tick(); ui();
-      note(rec ? (P.countIn ? `Aftellen… opnemen op ${t.name}` : `Opnemen op ${t.name}`) : 'Afspelen');
+      { const h = heardNow(); app.log(null, `tracks: ${rec ? 'opname' : 'afspelen'} klok=${clk.src} ctx=${ac.currentTime.toFixed(3)} gehoord=${h.toFixed(3)} T0=${T0.toFixed(3)} latentie=${((ac.outputLatency || 0) + (ac.baseLatency || 0)).toFixed(3)} ${mixed ? 'backing-mix' : list.length + ' losse tracks'} ${(total / 1048576).toFixed(0)} MB`); }
+      run.timer = setInterval(tick, 50); tick(); ui(); meters();
+      note(rec ? (P.countIn ? `Aftellen… opnemen op ${t.name}` : `Opnemen op ${t.name}`) : (mixed ? 'Afspelen (begeleiding als één mix: geheugenbudget)' : 'Afspelen'));
     } catch (e) { note('Starten mislukt: ' + e.message); app.log(false, 'tracks: ' + e.message); stopAll(true); }
   }
   function tick() {
@@ -163,11 +253,12 @@
     if (!run) { mode = 'idle'; ui(); return; }
     clearInterval(run.timer); clearTimeout(run.trT);
     for (const s of run.srcs) { try { s.stop(); } catch {} }
-    for (const n of run.nodes) { try { n.g.disconnect(); n.p.disconnect(); } catch {} }
+    for (const n of run.nodes) { try { n.g.disconnect(); n.p.disconnect(); n.an.disconnect(); } catch {} }
+    cancelAnimationFrame(meterRaf);
     try { run.clickGain.disconnect(); } catch {}
     const r = run; run = null; mode = 'idle';
     if (r.rec) { app.eng.transport({ bpm: P.bpm, playing: false, ppq: -1 }); finishTake(r); }
-    app.panic(); ui(); draw(); drawHead(-1);
+    app.panic(); ui(); draw(); drawHead(-1); prefreeze();
     if (!silent && !r.rec) note('Gestopt.');
   }
   const stop = () => stopAll(false);
@@ -219,24 +310,22 @@
   // ---------- export WAV (mix zoals de mixer staat) ----------
   async function exportWav() {
     if (mode !== 'idle') return;
-    commitSound(); mode = 'prep'; ui();
+    commitSound(); mode = 'prep'; ui(); clearTimeout(preT);
     try {
-      const bufs = await freezeAll(P.tracks.filter((t) => events(t).length), 'Mix renderen');
-      if (!bufs.length) { note('Nog niets om te exporteren.'); return; }
-      const sr = app.ctx.sampleRate, len = Math.max(...bufs.map((b) => b.buf.length));
-      const oc = new OfflineAudioContext(2, len, sr);
-      for (const b of bufs) { const n = chain(oc, b.t, oc.destination), s = oc.createBufferSource(); s.buffer = b.buf; s.connect(n.g); s.start(0); }
-      note('Mix renderen…'); const mix = await oc.startRendering();
-      const L = mix.getChannelData(0), R = mix.getChannelData(1);
+      const list = P.tracks.filter((t) => events(t).length);
+      if (!list.length) { note('Nog niets om te exporteren.'); return; }
+      for (let i = 0; i < list.length; i++) { if (!fresh(list[i])) note(`Mix renderen ${i + 1}/${list.length}: ${list[i].name}`); await ensureFrozen(list[i], 'Mix renderen'); }
+      const sr = app.ctx.sampleRate, len = Math.max(...list.map((t) => cache.get(t.id).frames));
+      note('Mix maken…'); const { L, R } = await mixDown(list, len, true);
       let end = len; while (end > sr && Math.abs(L[end - 1]) < 1e-5 && Math.abs(R[end - 1]) < 1e-5) end--;   // stille staart weg
       const wav = wav24(L, R, Math.min(len, end + Math.round(sr * 0.1)), sr);
       const d = new Date(), p2 = (n) => String(n).padStart(2, '0');
       const file = new File([wav.data], `KURG_Tracks_${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}.wav`, { type: 'audio/wav' });
       window.__kurgTracksLast = { frames: wav.frames, sr, peak: wav.peak, size: file.size, name: file.name };
       $('trShare').hidden = false; $('trShare').onclick = () => app.shareFile(file, 'audio/wav', note);
-      note(`WAV klaar: ${(wav.frames / sr).toFixed(1).replace('.', ',')} s, ${(file.size / 1048576).toFixed(1).replace('.', ',')} MB, piek ${wav.peak > 0 ? (20 * Math.log10(wav.peak)).toFixed(1).replace('.', ',') : '−∞'} dBFS${wav.peak >= 1 ? ' (clipping: zet volumes lager)' : ''}. Tik op Deel/bewaar.`);
+      note(`WAV klaar: ${(wav.frames / sr).toFixed(1).replace('.', ',')} s, ${(file.size / 1048576).toFixed(1).replace('.', ',')} MB, piek ${wav.peak > 0 ? (20 * Math.log10(wav.peak)).toFixed(1).replace('.', ',') : '−∞'} dBFS${wav.peak >= 1 ? ' (clipping: zet master of volumes lager)' : ''}. Tik op Deel/bewaar.`);
     } catch (e) { note('Export mislukt: ' + e.message); }
-    finally { mode = 'idle'; ui(); }
+    finally { mode = 'idle'; ui(); prefreeze(); }
   }
   function wav24(L, R, n, sr) {
     const buf = new ArrayBuffer(44 + n * 6), v = new DataView(buf), u8 = new Uint8Array(buf);
@@ -249,19 +338,40 @@
   }
 
   // ---------- UI ----------
+  const nNotes = (t) => events(t).filter((e) => (e.b[0] & 0xF0) === 0x90 && e.b[2] > 0).length;
+  const sndText = (t) => { const n = nNotes(t), st = !n ? '' : busy.has(t.id) ? ' · ⟳ rendert' : (t.id !== P.sel && fresh(t)) ? ' · ❄ bevroren' : '';
+    return (t.sound ? `♪ ${t.sound.name || 'klank'}` : '') + ` · ${n ? n + ' noten' : 'nog geen noten'}` + st; };
+  function drawStatus() { for (const li of document.querySelectorAll('#trList .trk')) { const t = P.tracks.find((x) => x.id === li.dataset.id), el = li.querySelector('.snd'); if (t && el) el.textContent = sndText(t); } if (mode === 'idle') ui(); }
+  let meterRaf = 0; const tmp = new Float32Array(512);
+  const level = (an) => { an.getFloatTimeDomainData(tmp); let m = 0; for (let i = 0; i < tmp.length; i++) { const a = Math.abs(tmp[i]); if (a > m) m = a; } return m; };
+  const meterW = (pk) => pk <= 0 ? 0 : Math.max(0, Math.min(1, (20 * Math.log10(pk) + 48) / 48));   // −48…0 dBFS
+  function meters() {
+    cancelAnimationFrame(meterRaf);
+    const step = () => {
+      if (!bus) return;
+      const m = level(bus.an); $('trMMeter').style.setProperty('--m', meterW(m)); if (m >= 1) $('trClip').hidden = false;
+      const sel = document.querySelector('#trList .trk.sel .lv'); if (sel) sel.style.setProperty('--m', mode === 'play' ? 0 : meterW(level(bus.liveAn)));
+      if (run) for (const n of run.nodes) { const el = document.querySelector(`#trList .trk[data-id="${n.t.id}"] .lv`); if (el) el.style.setProperty('--m', meterW(level(n.an))); }
+      if (mode === 'play' || mode === 'rec') meterRaf = requestAnimationFrame(step);
+      else for (const el of document.querySelectorAll('#trList .lv,#trMMeter')) el.style.setProperty('--m', 0);
+    };
+    meterRaf = requestAnimationFrame(step);
+  }
   const note = (t) => { $('trNote').textContent = t; };
+  const dbTxt = (v) => v > 0 ? `${(20 * Math.log10(v)).toFixed(1).replace('.', ',')} dB` : '−∞';
   const fmtPos = (q) => { const b = Math.floor(q / barQ()), r = q - b * barQ(), bt = Math.floor(r / beatQ()); return `${b + 1}.${bt + 1}`; };
   function ui() {
     const busy = mode !== 'idle', ready = !!app;
     $('trPlay').textContent = mode === 'play' ? '■ Stop' : '▶ Speel'; $('trPlay').classList.toggle('on', mode === 'play');
     $('trRec').textContent = mode === 'rec' ? '■ Stop' : '● Opnemen'; $('trRec').classList.toggle('on', mode === 'rec');
     $('trPlay').disabled = !ready || mode === 'prep' || mode === 'rec'; $('trRec').disabled = !ready || mode === 'prep' || mode === 'play' || !cur();
-    for (const id of ['trClick', 'trAdd', 'trExport', 'trNew', 'trBpm', 'trMeter', 'trCountIn', 'trQuant', 'trGrid', 'trBpmDn', 'trBpmUp']) $(id).disabled = !ready || busy;
+    for (const id of ['trMVol', 'trClick', 'trAdd', 'trExport', 'trNew', 'trBpm', 'trMeter', 'trCountIn', 'trQuant', 'trGrid', 'trBpmDn', 'trBpmUp']) $(id).disabled = !ready || busy;
     $('trAdd').disabled = $('trAdd').disabled || P.tracks.length >= MAX_TRACKS;
     $('trQuant').disabled = $('trQuant').disabled || !events(cur()).length;
     $('trClick').classList.toggle('on', P.click); $('trClick').setAttribute('aria-pressed', String(P.click));
     $('trBpm').value = P.bpm; $('trMeter').value = `${P.num}/${P.den}`; $('trCountIn').value = String(P.countIn); $('trGrid').value = P.grid;
-    const lim = maxQ(); $('trLimit').textContent = `max. ${Math.floor(lim / barQ())} maten · ${Math.round(Math.min(MAX_SEC, MAX_BARS * barQ() * qSec()))} s · ${P.tracks.length}/${MAX_TRACKS} tracks · audio ${memMB().toFixed(0)} MB`;
+    const lim = maxQ(); $('trLimit').textContent = `max. ${Math.floor(lim / barQ())} maten · ${Math.round(Math.min(MAX_SEC, MAX_BARS * barQ() * qSec()))} s · ${P.tracks.length}/${MAX_TRACKS} tracks · geheugen ${memMB().toFixed(0)}/${RAM_MB()} MB${stats.rtf.length ? ` · render ${(stats.rtf.reduce((x, y) => x + y, 0) / stats.rtf.length).toFixed(2).replace('.', ',')}× realtime` : ''}`;
+    $('trMVol').value = P.master; $('trMOut').textContent = dbTxt(P.master);
     for (const row of document.querySelectorAll('#trList .trk')) for (const el of row.querySelectorAll('button,input,select')) if (!el.classList.contains('live')) el.disabled = busy;
   }
   function draw() {
@@ -280,9 +390,8 @@
       const ms = (txt, key, aria) => { const b = el('button', { type: 'button', className: 'ms live' + (t[key] ? ' on' : ''), textContent: txt }, head); b.setAttribute('aria-pressed', String(t[key])); b.setAttribute('aria-label', aria);
         b.addEventListener('click', () => { t[key] = !t[key]; b.classList.toggle('on', t[key]); b.setAttribute('aria-pressed', String(t[key])); applyMix(); save(); }); };
       ms('M', 'mute', `Mute ${t.name}`); ms('S', 'solo', `Solo ${t.name}`);
-      const nOn = events(t).filter((e) => (e.b[0] & 0xF0) === 0x90 && e.b[2] > 0).length;
-      const snd = el('div', { className: 'snd muted', textContent: (t.sound ? `♪ ${t.sound.name || 'klank'}` : '') + ` · ${nOn ? nOn + ' noten' : 'nog geen noten'}` });
-      const rw = el('div', { className: 'rollw' }); const cv = el('canvas', { className: 'roll' }, rw); cv.setAttribute('aria-hidden', 'true'); cv.dataset.span = span; paint(cv, t, span);
+      const snd = el('div', { className: 'snd muted', textContent: sndText(t) });
+      const rw = el('div', { className: 'rollw' }); const cv = el('canvas', { className: 'roll' }, rw); el('i', { className: 'lv' }, rw); cv.setAttribute('aria-hidden', 'true'); cv.dataset.span = span; paint(cv, t, span);
       cv.addEventListener('click', () => select(t.id));
       const mix = el('div', { className: 'mx' });
       const rng = (lab, min, max, step, val, fn, fmt) => { const l = el('label', {}, mix); l.append(lab + ' '); const r = el('input', { type: 'range', min, max, step, value: val, className: 'live' }, l); const o = el('output', { textContent: fmt(val) }, l);
@@ -293,7 +402,7 @@
       if (!t.takes.length) tk.appendChild(new Option('geen take', '-1')); t.takes.forEach((x, k) => tk.appendChild(new Option(x.name, String(k))));
       tk.value = String(t.take); tk.addEventListener('change', () => { t.take = +tk.value; save(); draw(); });
       const del = el('button', { type: 'button', className: 'del', textContent: 'Verwijder' }, mix);
-      del.addEventListener('click', () => { if (!confirm(`${t.name} verwijderen?`)) return; P.tracks.splice(P.tracks.indexOf(t), 1); cache.delete(t.id); if (P.sel === t.id) { P.sel = P.tracks.length ? P.tracks[0].id : null; if (P.sel) applySound(cur()); } save(); draw(); });
+      del.addEventListener('click', () => { if (!confirm(`${t.name} verwijderen?`)) return; P.tracks.splice(P.tracks.indexOf(t), 1); cache.delete(t.id); idbDel(t.id); if (P.sel === t.id) { P.sel = P.tracks.length ? P.tracks[0].id : null; if (P.sel) applySound(cur()); } save(); draw(); });
       ul.appendChild(li); void snd;
     });
     ui();
@@ -335,7 +444,10 @@
     $('trGrid').addEventListener('change', () => { P.grid = $('trGrid').value; save(); });
     $('trQuant').addEventListener('click', () => { const t = cur(); if (t) quantize(t, P.grid); });
     $('trExport').addEventListener('click', exportWav);
-    $('trNew').addEventListener('click', () => { if (mode !== 'idle' || (P.tracks.length && !confirm('Nieuw project? Alle tracks worden verwijderd.'))) return; P = blankProject(); cache.clear(); save(); draw(); note('Nieuw project.'); });
+    $('trMVol').addEventListener('input', () => { P.master = +$('trMVol').value; $('trMOut').textContent = dbTxt(P.master); applyMix(); });
+    $('trMVol').addEventListener('change', save);
+    $('trClip').addEventListener('click', () => { $('trClip').hidden = true; });
+    $('trNew').addEventListener('click', () => { if (mode !== 'idle' || (P.tracks.length && !confirm('Nieuw project? Alle tracks worden verwijderd.'))) return; P = blankProject(); cache.clear(); idbClear(); save(); applyMix(); draw(); note('Nieuw project.'); });
     document.addEventListener('visibilitychange', () => { if (document.hidden && mode !== 'idle') { stopAll(false); note('Gestopt: de app ging naar de achtergrond. Wat al is opgenomen, is bewaard.'); } });
     let rt = 0; addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(() => { if (mode === 'idle') draw(); }, 200); });
   }
@@ -346,9 +458,13 @@
     wire(); draw(); note('Start de synth om tracks op te nemen.');
     const ready = () => {
       app = window.__kurgApp; app.onMidi(onMidi);
+      try { setupBus(); } catch (e) { app.log(false, 'tracks: bus: ' + e.message); }
+      if (P.master == null) P.master = 1;
       if (cur()) applySound(cur());
       note(P.tracks.length ? `Project geladen: ${P.tracks.length} track(s). De synth heeft de klank van de geselecteerde track.` : 'Tik op + Track om te beginnen.');
-      window.__kurgTracks = { get project() { return P; }, get mode() { return mode; }, start, stop, select, quantize: (g) => quantize(cur(), g), exportWav, posQ, cache, events };
+      prefreeze(); meters();
+      const importTrack = (name, sound, ev) => { if (P.tracks.length >= MAX_TRACKS) return null; const t = newTrack(P.tracks.length, sound); t.name = name; P.tracks.push(t); addTake(t, { name: 'Import', ev }); draw(); prefreeze(); return t.id; };
+      window.__kurgTracks = { get project() { return P; }, get mode() { return mode; }, start, stop, select, quantize: (g) => quantize(cur(), g), exportWav, posQ, cache, events, stats, fresh, mixDown, pcm, get bus() { return bus; }, get budgetMB() { return RAM_MB(); }, importTrack, get run() { return run; } };
       ui();
     };
     if (window.__kurgApp) ready(); else addEventListener('kurg:ready', ready, { once: true });

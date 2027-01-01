@@ -147,6 +147,14 @@ pre{background:#0d0e0f;border:1px solid #333;border-radius:8px;padding:10px;whit
 .h2knob{padding:5px 6px;gap:2px}
 #wheelbox{width:40px}#wheel{width:36px}
 }
+#trMaster label{flex:1 1 10em;min-width:0}#trMVol{flex:1;min-width:80px;height:32px;accent-color:var(--acc2)}#trMOut{min-width:4.4em;font-size:12px;font-variant-numeric:tabular-nums}
+.meter{position:relative;flex:1 1 6em;min-width:60px;height:10px;border-radius:5px;background:#0d0e0f;border:1px solid #3a3d42;overflow:hidden}
+.meter i,#trList .lv{transform-origin:left;transform:scaleX(var(--m,0));background:linear-gradient(90deg,#3fa34d 0 70%,#d9a400 85%,#e0342f)}
+.meter i{position:absolute;inset:0}
+#trList .lv{position:absolute;left:0;right:0;bottom:0;height:3px;border-radius:0 0 6px 6px;pointer-events:none}
+#trClip{background:#e0342f;border-color:#e0342f;color:#fff;font-weight:700;font-size:12px}
+#pTrk #trMaster>*{flex:1 1 auto}#pTrk #trMaster>output,#pTrk #trMaster>button{flex:0 0 auto}
+@media (orientation:landscape) and (max-height:500px){#trMaster{margin-bottom:6px}}
 /* PWA-T1: Tracks */
 .trbar{gap:6px}#trPos{min-width:3.6em;text-align:center;font-variant-numeric:tabular-nums;font-weight:700;color:var(--hi);font-size:16px}
 #trRec.on{background:var(--acc);border-color:var(--acc);color:#fff}#trClick.on{border-color:var(--acc2);color:var(--hi)}
@@ -236,6 +244,8 @@ pre{background:#0d0e0f;border:1px solid #333;border-radius:8px;padding:10px;whit
     <div class="grp"><button id="trBpmDn" type="button" aria-label="Projecttempo omlaag" disabled>−</button><label>Tempo <input id="trBpm" type="number" inputmode="numeric" min="30" max="300" value="120" disabled></label><button id="trBpmUp" type="button" aria-label="Projecttempo omhoog" disabled>+</button></div>
     <label>Maat <select id="trMeter" disabled><option>2/4</option><option>3/4</option><option selected>4/4</option><option>5/4</option><option>6/8</option><option>7/8</option></select></label>
    </div>
+   <div class="row trbar" id="trMaster"><label>Master <input id="trMVol" type="range" min="0" max="1" step="0.01" value="1" disabled></label><output id="trMOut">0,0 dB</output>
+    <div id="trMMeter" class="meter" role="img" aria-label="Masterniveau"><i></i></div><button id="trClip" type="button" hidden aria-label="Clipping, tik om te wissen">CLIP</button></div>
    <ul id="trList"></ul>
    <div class="row trbar">
     <button id="trAdd" type="button" disabled>+ Track</button>
